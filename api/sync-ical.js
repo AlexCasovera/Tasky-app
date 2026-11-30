@@ -71,8 +71,10 @@ function parseIcsEvents(icsText) {
 
     for (const line of lines) {
       if (line.startsWith('UID:')) uid = line.slice(4).trim();
-      else if (line.startsWith('SUMMARY:')) summary = line.slice(8).trim();
-      else if (line.startsWith('STATUS:')) status = line.slice(7).trim().toUpperCase();
+      else if (line.startsWith('SUMMARY')) {
+        const cIdx = line.indexOf(':');
+        if (cIdx !== -1) summary = line.slice(cIdx + 1).trim();
+      } else if (line.startsWith('STATUS:')) status = line.slice(7).trim().toUpperCase();
       else if (line.startsWith('DTSTART')) dtStartLine = line;
       else if (line.startsWith('DTEND')) dtEndLine = line;
     }
@@ -177,12 +179,13 @@ export default async function handler(req, res) {
         message: 'No active units with iCal URLs configured.',
         created: 0,
         updated: 0,
-        cancelled: 0
+        cancelled: 0,
+        warnings: []
       });
     }
 
     const propertyManagerMap = new Map(
-      (properties || []).map(p => [p.name, p.turnover_manager || ''])
+      (properties || []).map(p => [p.name, (p.turnover_manager || '').trim()])
     );
 
     const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Phoenix' }).format(new Date());
@@ -193,17 +196,22 @@ export default async function handler(req, res) {
     let createdCount = 0;
     let updatedCount = 0;
     let cancelledCount = 0;
-    const managerNewBookings = new Map(); // managerName -> array of summary strings
+    const managerNewBookings = new Map();
     const unitSummaries = [];
+    const warnings = [];
 
     for (const unit of units) {
       if (!unit.ical_url || !unit.ical_url.startsWith('http')) continue;
 
       const turnoverManager = propertyManagerMap.get(unit.property_name) || '';
+      if (!turnoverManager) {
+        warnings.push(`${unit.property_name}: Assign a Turnover Clean Manager before syncing.`);
+        continue;
+      }
 
       const icsRes = await fetch(unit.ical_url);
       if (!icsRes.ok) {
-        unitSummaries.push({ unit: unit.unit_name, error: `HTTP ${icsRes.status}` });
+        warnings.push(`${unit.unit_name}: Calendar fetch returned HTTP ${icsRes.status}`);
         continue;
       }
 
@@ -266,7 +274,7 @@ export default async function handler(req, res) {
             title: fullTaskTitle,
             description: `${taskDesc}\n\n📅 Guest Checkout: ${resv.summary} (${resv.checkInDate} → ${resv.checkOutDate}) • ${turnTag}`,
             company: taskCompany,
-            assignees: [],
+            assignees: [turnoverManager],
             date: resv.checkOutDate,
             date_scheduled: resv.checkOutDate,
             start_time: '11:00',
@@ -290,7 +298,7 @@ export default async function handler(req, res) {
             notify_on_comment: true,
             notify_on_deadline_change: true,
             notify_on_task_created: true,
-            comments: [`🤖 Auto-created from iCal (${unit.property_name} — ${unit.unit_name}) for ${resv.summary} checkout`],
+            comments: [`🤖 Auto-created from iCal (${unit.property_name} — ${unit.unit_name}) for ${resv.summary} checkout • Assigned to ${turnoverManager}`],
             chained_steps: [],
             completed_dates: [],
             exception_dates: [],
@@ -310,24 +318,32 @@ export default async function handler(req, res) {
           };
 
           const { error: insErr } = await supabase.from('tasks').insert(newTaskPayload);
-          if (!insErr) {
+          if (insErr) {
+            warnings.push(`${unit.unit_name} (${resv.checkOutDate}): ${insErr.message}`);
+          } else {
             createdCount++;
-            if (turnoverManager) {
-              const list = managerNewBookings.get(turnoverManager) || [];
-              list.push(`${unit.unit_name} (${resv.checkOutDate}${isSameDayTurn ? ' 🔥' : ''})`);
-              managerNewBookings.set(turnoverManager, list);
-            }
+            const list = managerNewBookings.get(turnoverManager) || [];
+            list.push(`${unit.unit_name} (${resv.checkOutDate}${isSameDayTurn ? ' 🔥' : ''})`);
+            managerNewBookings.set(turnoverManager, list);
           }
         } else if (existing.status !== 'completed') {
-          if (existing.date !== resv.checkOutDate || existing.priority !== priority) {
+          const needsAssigneeBackfill = !Array.isArray(existing.assignees) || existing.assignees.length === 0;
+          const dateOrPriorityChanged = existing.date !== resv.checkOutDate || existing.priority !== priority;
+
+          if (dateOrPriorityChanged || needsAssigneeBackfill) {
             const oldDate = existing.date;
-            const syncNote = `🔄 iCal Sync updated checkout from ${oldDate} to ${resv.checkOutDate} (${turnTag})`;
+            const nextAssignees = needsAssigneeBackfill ? [turnoverManager] : existing.assignees;
+            const syncNote = dateOrPriorityChanged
+              ? `🔄 iCal Sync updated checkout from ${oldDate} to ${resv.checkOutDate} (${turnTag})`
+              : `👤 Auto-assigned to Turnover Clean Manager ${turnoverManager}`;
+
             await supabase
               .from('tasks')
               .update({
                 date: resv.checkOutDate,
                 date_scheduled: resv.checkOutDate,
                 priority,
+                assignees: nextAssignees,
                 task_type: 'turnover',
                 comments: [...(existing.comments || []), syncNote]
               })
@@ -335,8 +351,7 @@ export default async function handler(req, res) {
 
             updatedCount++;
 
-            // Notify Turnover Manager
-            if (turnoverManager) {
+            if (dateOrPriorityChanged) {
               await notifyUser(
                 supabase,
                 turnoverManager,
@@ -347,21 +362,20 @@ export default async function handler(req, res) {
                 existing.id,
                 resv.checkOutDate
               );
-            }
 
-            // Notify any cleaner already assigned to this turnover
-            for (const cleaner of existing.assignees || []) {
-              if (cleaner !== turnoverManager) {
-                await notifyUser(
-                  supabase,
-                  cleaner,
-                  'schedule',
-                  `🔄 Turnover Rescheduled: "${existing.title}" moved from ${oldDate} to ${resv.checkOutDate}`,
-                  '🔄 Assigned Clean Rescheduled',
-                  `${existing.title} moved to ${resv.checkOutDate}.`,
-                  existing.id,
-                  resv.checkOutDate
-                );
+              for (const cleaner of nextAssignees) {
+                if (cleaner !== turnoverManager) {
+                  await notifyUser(
+                    supabase,
+                    cleaner,
+                    'schedule',
+                    `🔄 Turnover Rescheduled: "${existing.title}" moved from ${oldDate} to ${resv.checkOutDate}`,
+                    '🔄 Assigned Clean Rescheduled',
+                    `${existing.title} moved to ${resv.checkOutDate}.`,
+                    existing.id,
+                    resv.checkOutDate
+                  );
+                }
               }
             }
           }
@@ -379,18 +393,16 @@ export default async function handler(req, res) {
           await supabase.from('tasks').delete().eq('id', existing.id);
           cancelledCount++;
 
-          if (turnoverManager) {
-            await notifyUser(
-              supabase,
-              turnoverManager,
-              'delete',
-              `🚫 Turnover Cancelled: "${existing.title}" on ${existing.date} was removed from the calendar.`,
-              '🚫 Guest Cancellation — Clean Removed',
-              `${unit.unit_name} (${existing.date}) cancelled and removed from schedule.`,
-              null,
-              null
-            );
-          }
+          await notifyUser(
+            supabase,
+            turnoverManager,
+            'delete',
+            `🚫 Turnover Cancelled: "${existing.title}" on ${existing.date} was removed from the calendar.`,
+            '🚫 Guest Cancellation — Clean Removed',
+            `${unit.unit_name} (${existing.date}) cancelled and removed from schedule.`,
+            null,
+            null
+          );
 
           for (const cleaner of existing.assignees || []) {
             if (cleaner !== turnoverManager) {
@@ -416,19 +428,19 @@ export default async function handler(req, res) {
       });
     }
 
-    // Send ONE batched summary notification per Turnover Manager for newly discovered bookings
+    // Send ONE batched summary notification per Turnover Manager for newly assigned turnovers
     for (const [managerName, items] of managerNewBookings.entries()) {
       const summaryText =
         items.length === 1
-          ? `🛏️ New Turnover Added to Backlog: ${items[0]}`
-          : `🛏️ ${items.length} New Turnovers Added to Backlog: ${items.slice(0, 4).join(', ')}${items.length > 4 ? ` +${items.length - 4} more` : ''}`;
+          ? `🛏️ New Turnover Assigned: ${items[0]}`
+          : `🛏️ ${items.length} New Turnovers Assigned to You: ${items.slice(0, 4).join(', ')}${items.length > 4 ? ` +${items.length - 4} more` : ''}`;
 
       await notifyUser(
         supabase,
         managerName,
         'new_task',
         summaryText,
-        `🛏️ ${items.length} New Turnover${items.length === 1 ? '' : 's'} Ready to Assign`,
+        `🛏️ ${items.length} New Turnover${items.length === 1 ? '' : 's'} Assigned`,
         items.slice(0, 3).join(', ') + (items.length > 3 ? ` (+${items.length - 3} more)` : ''),
         null,
         null
@@ -440,7 +452,8 @@ export default async function handler(req, res) {
       created: createdCount,
       updated: updatedCount,
       cancelled: cancelledCount,
-      units: unitSummaries
+      units: unitSummaries,
+      warnings
     });
   } catch (err) {
     console.error('iCal Sync Error:', err);

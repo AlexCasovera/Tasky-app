@@ -81,12 +81,14 @@ export default function SettingsModal({
   const [savedTemplates, setSavedTemplates] = useState([]);
   const [isSyncingIcal, setIsSyncingIcal] = useState(false);
 
-  // New / Edit Property State
+  // New / Edit Property State (Requires Turnover Clean Manager)
   const [newPropName, setNewPropName] = useState('');
   const [newPropNotes, setNewPropNotes] = useState('');
+  const [newPropManager, setNewPropManager] = useState(() => currentUserName || teamMembers[0]?.name || '');
   const [editingPropId, setEditingPropId] = useState(null);
   const [editPropName, setEditPropName] = useState('');
   const [editPropNotes, setEditPropNotes] = useState('');
+  const [editPropManager, setEditPropManager] = useState('');
 
   // New / Edit Unit State (Multi-Tag Blueprints + iCal Template)
   const [selectedPropForUnit, setSelectedPropForUnit] = useState('');
@@ -144,23 +146,32 @@ export default function SettingsModal({
   useEffect(() => {
     if (isQcManagerOpen) {
       fetchPropertiesAndQc();
+      if (!newPropManager) {
+        setNewPropManager(currentUserName || teamMembers[0]?.name || '');
+      }
     }
   }, [isQcManagerOpen]);
 
   const handleTriggerIcalSync = async (specificUnitId = null) => {
+    const missingMgrProps = properties.filter(p => !(p.turnover_manager || '').trim());
+    if (missingMgrProps.length > 0) {
+      return alert(
+        `⚠️ Please assign a Turnover Clean Manager to every property first:\n\n` +
+        missingMgrProps.map(p => `• ${p.name}`).join('\n')
+      );
+    }
+
     setIsSyncingIcal(true);
     try {
       const payload = specificUnitId ? { unitId: specificUnitId } : {};
-      let res;
-      try {
+      let res = await fetch('/api/sync-ical', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (res.status === 404) {
         res = await fetch('https://tasky-app-gilt.vercel.app/api/sync-ical', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        if (res.status === 404) throw new Error('Primary 404');
-      } catch {
-        res = await fetch('/api/sync-ical', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -170,11 +181,16 @@ export default function SettingsModal({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Sync failed');
 
+      const warningLines = Array.isArray(data.warnings) && data.warnings.length > 0
+        ? `\n\n⚠️ Notices:\n${data.warnings.map(w => `• ${w}`).join('\n')}`
+        : '';
+
       alert(
         `✅ iCal Sync Complete!\n\n` +
         `• New Tasks Created: ${data.created}\n` +
         `• Existing Tasks Updated: ${data.updated}\n` +
-        `• Cancelled Stays Removed: ${data.cancelled}`
+        `• Cancelled Stays Removed: ${data.cancelled}` +
+        warningLines
       );
     } catch (err) {
       alert(`iCal Sync Error: ${err.message}`);
@@ -185,9 +201,12 @@ export default function SettingsModal({
 
   const handleCreateProperty = async () => {
     if (!newPropName.trim()) return alert('Enter a property name (e.g., The Cedara).');
+    if (!newPropManager.trim()) return alert('Select a required Turnover Clean Manager for this property.');
+
     const { error } = await supabase.from('properties').insert({
       name: newPropName.trim(),
-      notes: newPropNotes.trim()
+      notes: newPropNotes.trim(),
+      turnover_manager: newPropManager.trim()
     });
     if (error) return alert(`Error adding property: ${error.message}`);
     setNewPropName('');
@@ -199,15 +218,21 @@ export default function SettingsModal({
     setEditingPropId(prop.id);
     setEditPropName(prop.name || '');
     setEditPropNotes(prop.notes || '');
+    setEditPropManager(prop.turnover_manager || currentUserName || teamMembers[0]?.name || '');
   };
 
   const handleSaveEditProperty = async (prop) => {
     const trimmedName = editPropName.trim();
     if (!trimmedName) return alert('Property name cannot be empty.');
+    if (!editPropManager.trim()) return alert('A Turnover Clean Manager is required for every property.');
 
     const { error } = await supabase
       .from('properties')
-      .update({ name: trimmedName, notes: editPropNotes.trim() })
+      .update({
+        name: trimmedName,
+        notes: editPropNotes.trim(),
+        turnover_manager: editPropManager.trim()
+      })
       .eq('id', prop.id);
 
     if (error) return alert(`Error updating property: ${error.message}`);
@@ -227,6 +252,7 @@ export default function SettingsModal({
     setEditingPropId(null);
     setEditPropName('');
     setEditPropNotes('');
+    setEditPropManager('');
     fetchPropertiesAndQc();
   };
 
@@ -261,6 +287,9 @@ export default function SettingsModal({
   const handleCreateUnit = async () => {
     const parentProp = properties.find(p => p.id === selectedPropForUnit);
     if (!parentProp) return alert('Please select a parent property.');
+    if (!(parentProp.turnover_manager || '').trim()) {
+      return alert(`Please assign a Turnover Clean Manager to "${parentProp.name}" before adding units.`);
+    }
     if (!newUnitName.trim()) return alert('Enter a unit/room name (e.g., Craftsman S1 - Mesquite Suite).');
 
     const finalTags = newBlueprintTagInput.trim()
@@ -1399,7 +1428,7 @@ export default function SettingsModal({
                   <div>
                     <span className="font-bold text-purple-950 block">📅 Automated iCal Checkout Sync</span>
                     <span className="text-[11px] text-purple-800">
-                      Generates unassigned template tasks for checkouts within 60 days (ignores Blocked Off / Unavailable stays).
+                      Generates template tasks assigned to each property's Turnover Clean Manager within 60 days (ignores Blocked Off stays).
                     </span>
                   </div>
                   <button
@@ -1412,24 +1441,37 @@ export default function SettingsModal({
                   </button>
                 </div>
 
-                {/* ADD PARENT PROPERTY */}
+                {/* ADD PARENT PROPERTY (REQUIRES TURNOVER CLEAN MANAGER) */}
                 <div className="bg-white p-4 rounded-lg border border-gray-200 flex flex-col gap-2 text-xs">
                   <span className="font-bold uppercase tracking-wider text-gray-700">+ Add Parent Property (Hotel / Office / Client)</span>
-                  <div className="flex gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <input
                       type="text"
                       value={newPropName}
                       onChange={(e) => setNewPropName(e.target.value)}
                       placeholder="Property Name (e.g., The Cedara)"
-                      className="flex-1 p-2 border border-gray-300 rounded bg-white font-bold"
+                      className="p-2 border border-gray-300 rounded bg-white font-bold"
                     />
                     <input
                       type="text"
                       value={newPropNotes}
                       onChange={(e) => setNewPropNotes(e.target.value)}
                       placeholder="Location / Notes (optional)"
-                      className="flex-1 p-2 border border-gray-300 rounded bg-white"
+                      className="p-2 border border-gray-300 rounded bg-white"
                     />
+                    <select
+                      value={newPropManager}
+                      onChange={(e) => setNewPropManager(e.target.value)}
+                      required
+                      className="p-2 border border-purple-300 rounded bg-purple-50/40 font-bold text-purple-950"
+                    >
+                      <option value="" disabled>Select Clean Manager (Required)...</option>
+                      {teamMembers.map(m => (
+                        <option key={m.id} value={m.name}>Manager: {m.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex justify-end">
                     <button
                       type="button"
                       onClick={handleCreateProperty}
@@ -1552,6 +1594,7 @@ export default function SettingsModal({
                   {properties.map(prop => {
                     const childUnits = propertyUnits.filter(u => u.property_id === prop.id || u.property_name === prop.name);
                     const isEditingThisProp = editingPropId === prop.id;
+                    const hasManager = Boolean((prop.turnover_manager || '').trim());
 
                     return (
                       <div key={prop.id} className="bg-white p-3.5 rounded-lg border border-gray-200 text-xs shadow-2xs">
@@ -1562,15 +1605,25 @@ export default function SettingsModal({
                               value={editPropName}
                               onChange={(e) => setEditPropName(e.target.value)}
                               placeholder="Property Name"
-                              className="flex-1 min-w-[160px] p-1.5 border border-blue-300 rounded bg-blue-50/40 font-bold"
+                              className="flex-1 min-w-[140px] p-1.5 border border-blue-300 rounded bg-blue-50/40 font-bold"
                             />
                             <input
                               type="text"
                               value={editPropNotes}
                               onChange={(e) => setEditPropNotes(e.target.value)}
                               placeholder="Location / Notes"
-                              className="flex-1 min-w-[160px] p-1.5 border border-gray-300 rounded bg-white"
+                              className="flex-1 min-w-[140px] p-1.5 border border-gray-300 rounded bg-white"
                             />
+                            <select
+                              value={editPropManager}
+                              onChange={(e) => setEditPropManager(e.target.value)}
+                              className="p-1.5 border border-purple-300 rounded bg-white font-bold"
+                            >
+                              <option value="" disabled>Select Clean Manager...</option>
+                              {teamMembers.map(m => (
+                                <option key={m.id} value={m.name}>{m.name}</option>
+                              ))}
+                            </select>
                             <button
                               type="button"
                               onClick={() => handleSaveEditProperty(prop)}
@@ -1611,21 +1664,36 @@ export default function SettingsModal({
                           </div>
                         )}
 
-                        {/* PER-PROPERTY TURNOVER CLEAN MANAGER */}
-                        <div className="flex items-center justify-between gap-2 bg-purple-50/60 px-2.5 py-1.5 rounded border border-purple-200 mb-2 flex-wrap">
-                          <span className="text-[10px] font-bold text-purple-950 uppercase tracking-wider shrink-0">
-                            🔔 Turnover Clean Manager:
+                        {/* REQUIRED TURNOVER CLEAN MANAGER SELECTOR */}
+                        <div className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border mb-2 flex-wrap ${
+                          hasManager ? 'bg-purple-50/60 border-purple-200' : 'bg-red-50 border-red-300'
+                        }`}>
+                          <span className={`text-[10px] font-bold uppercase tracking-wider shrink-0 ${
+                            hasManager ? 'text-purple-950' : 'text-red-800'
+                          }`}>
+                            {hasManager
+                              ? '🔔 Turnover Clean Manager (Auto-Assigned):'
+                              : '⚠️ Required: Select Turnover Clean Manager:'}
                           </span>
                           <select
                             value={prop.turnover_manager || ''}
                             onChange={async (e) => {
                               const mgr = e.target.value;
+                              if (!mgr) return;
                               setProperties(prev => prev.map(p => p.id === prop.id ? { ...p, turnover_manager: mgr } : p));
-                              await supabase.from('properties').update({ turnover_manager: mgr }).eq('id', prop.id);
+                              const { error } = await supabase
+                                .from('properties')
+                                .update({ turnover_manager: mgr })
+                                .eq('id', prop.id);
+                              if (error) alert(`Error saving Turnover Manager: ${error.message}`);
                             }}
-                            className="text-xs font-bold p-1 border border-purple-300 rounded bg-white"
+                            className={`text-xs font-bold p-1 border rounded bg-white ${
+                              hasManager ? 'border-purple-300' : 'border-red-400 text-red-900'
+                            }`}
                           >
-                            <option value="">None (Silent Sync)</option>
+                            {!hasManager && (
+                              <option value="" disabled>Select Manager (Required)...</option>
+                            )}
                             {teamMembers.map(m => (
                               <option key={m.id} value={m.name}>{m.name}</option>
                             ))}
