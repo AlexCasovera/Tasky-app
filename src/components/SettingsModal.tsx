@@ -186,7 +186,7 @@ const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
       });
 
       if (res.status === 404) {
-        res = await fetch('https://tasky-app-gilt.vercel.app/api/sync-ical', {
+        res = await fetch('https://tasky-app-5gkh-alpha.vercel.app/api/sync-ical', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -195,6 +195,12 @@ const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Sync failed');
+
+      const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
+        ? `\n\n📋 Feed Breakdown:\n${data.units
+            .map(u => `• ${u.unit}: ${u.reservationsFound} guest stay(s), ${u.blockedIgnored} blocked ignored`)
+            .join('\n')}`
+        : '';
 
       const warningLines = Array.isArray(data.warnings) && data.warnings.length > 0
         ? `\n\n⚠️ Notices:\n${data.warnings.map(w => `• ${w}`).join('\n')}`
@@ -205,6 +211,7 @@ const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
         `• New Tasks Created: ${data.created}\n` +
         `• Existing Tasks Updated: ${data.updated}\n` +
         `• Cancelled Stays Removed: ${data.cancelled}` +
+        unitBreakdown +
         warningLines
       );
     } catch (err) {
