@@ -161,39 +161,31 @@ export default function SettingsModal({
       );
     }
 
-const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
-        ? `\n\n📋 Feed Breakdown:\n${data.units
-            .map(u => `• ${u.unit}: ${u.reservationsFound} guest stay(s), ${u.blockedIgnored} blocked ignored`)
-            .join('\n')}`
-        : '';
-
-      alert(
-        `✅ iCal Sync Complete!\n\n` +
-        `• New Tasks Created: ${data.created}\n` +
-        `• Existing Tasks Updated: ${data.updated}\n` +
-        `• Cancelled Stays Removed: ${data.cancelled}` +
-        unitBreakdown +
-        warningLines
-      );
-
     setIsSyncingIcal(true);
     try {
       const payload = specificUnitId ? { unitId: specificUnitId } : {};
-      let res = await fetch('/api/sync-ical', {
+      const isLocalDev =
+        window.location.hostname.includes('github.dev') ||
+        window.location.hostname === 'localhost';
+
+      const endpoint = isLocalDev
+        ? 'https://tasky-app-5gkh-alpha.vercel.app/api/sync-ical'
+        : '/api/sync-ical';
+
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
 
-      if (res.status === 404) {
-        res = await fetch('https://tasky-app-5gkh-alpha.vercel.app/api/sync-ical', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
+      const rawText = await res.text();
+      let data;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(`Server returned non-JSON response (HTTP ${res.status}).`);
       }
 
-      const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Sync failed');
 
       const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
@@ -547,7 +539,7 @@ const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
     try {
       let response;
       try {
-        response = await fetch('https://tasky-app-gilt.vercel.app/api/dispatch', {
+        response = await fetch('https://tasky-app-5gkh-alpha.vercel.app/api/dispatch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
