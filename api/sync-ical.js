@@ -209,7 +209,11 @@ export default async function handler(req, res) {
         continue;
       }
 
-      const icsRes = await fetch(unit.ical_url);
+      const bustUrl = `${unit.ical_url}${unit.ical_url.includes('?') ? '&' : '?'}nocache=${Date.now()}`;
+      const icsRes = await fetch(bustUrl, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache' }
+      });
       if (!icsRes.ok) {
         warnings.push(`${unit.unit_name}: Calendar fetch returned HTTP ${icsRes.status}`);
         continue;

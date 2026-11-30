@@ -161,6 +161,21 @@ export default function SettingsModal({
       );
     }
 
+const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
+        ? `\n\n📋 Feed Breakdown:\n${data.units
+            .map(u => `• ${u.unit}: ${u.reservationsFound} guest stay(s), ${u.blockedIgnored} blocked ignored`)
+            .join('\n')}`
+        : '';
+
+      alert(
+        `✅ iCal Sync Complete!\n\n` +
+        `• New Tasks Created: ${data.created}\n` +
+        `• Existing Tasks Updated: ${data.updated}\n` +
+        `• Cancelled Stays Removed: ${data.cancelled}` +
+        unitBreakdown +
+        warningLines
+      );
+
     setIsSyncingIcal(true);
     try {
       const payload = specificUnitId ? { unitId: specificUnitId } : {};
