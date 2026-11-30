@@ -74,10 +74,12 @@ export default function SettingsModal({
 
   // Properties & AI QC Manager Modal State
   const [isQcManagerOpen, setIsQcManagerOpen] = useState(false);
-  const [qcTab, setQcTab] = useState('rules'); // 'properties' | 'rules'
+  const [qcTab, setQcTab] = useState('properties'); // 'properties' | 'rules'
   const [properties, setProperties] = useState([]);
   const [propertyUnits, setPropertyUnits] = useState([]);
   const [qcRules, setQcRules] = useState([]);
+  const [savedTemplates, setSavedTemplates] = useState([]);
+  const [isSyncingIcal, setIsSyncingIcal] = useState(false);
 
   // New / Edit Property State
   const [newPropName, setNewPropName] = useState('');
@@ -86,18 +88,20 @@ export default function SettingsModal({
   const [editPropName, setEditPropName] = useState('');
   const [editPropNotes, setEditPropNotes] = useState('');
 
-  // New / Edit Unit State (Multi-Tag Blueprints)
+  // New / Edit Unit State (Multi-Tag Blueprints + iCal Template)
   const [selectedPropForUnit, setSelectedPropForUnit] = useState('');
   const [newUnitName, setNewUnitName] = useState('');
-  const [newUnitBlueprints, setNewUnitBlueprints] = useState(['Office']);
+  const [newUnitBlueprints, setNewUnitBlueprints] = useState(['Studio']);
   const [newBlueprintTagInput, setNewBlueprintTagInput] = useState('');
   const [newUnitIcal, setNewUnitIcal] = useState('');
+  const [newUnitTemplateTitle, setNewUnitTemplateTitle] = useState('Clean QC -');
 
   const [editingUnitId, setEditingUnitId] = useState(null);
   const [editUnitName, setEditUnitName] = useState('');
   const [editUnitBlueprints, setEditUnitBlueprints] = useState([]);
   const [editBlueprintTagInput, setEditBlueprintTagInput] = useState('');
   const [editUnitIcal, setEditUnitIcal] = useState('');
+  const [editUnitTemplateTitle, setEditUnitTemplateTitle] = useState('Clean QC -');
 
   // New / Edit AI QC Rule Form
   const [editingRuleId, setEditingRuleId] = useState(null);
@@ -119,19 +123,22 @@ export default function SettingsModal({
   };
 
   const fetchPropertiesAndQc = async () => {
-    const [{ data: propsData }, { data: unitsData }, { data: rulesData }] = await Promise.all([
+    const [{ data: propsData }, { data: unitsData }, { data: rulesData }, { data: tplData }] = await Promise.all([
       supabase.from('properties').select('*').order('name'),
       supabase.from('property_units').select('*').order('property_name').order('unit_name'),
-      supabase.from('ai_qc_rules').select('*').order('blueprint').order('area_name')
+      supabase.from('ai_qc_rules').select('*').order('blueprint').order('area_name'),
+      supabase.from('task_templates').select('*').order('title')
     ]);
     if (propsData) {
       setProperties(propsData);
+      const cedara = propsData.find(p => p.name.toLowerCase().includes('cedara'));
       if (!selectedPropForUnit && propsData.length > 0) {
-        setSelectedPropForUnit(propsData[0].id);
+        setSelectedPropForUnit(cedara ? cedara.id : propsData[0].id);
       }
     }
     if (unitsData) setPropertyUnits(unitsData);
     if (rulesData) setQcRules(rulesData);
+    if (tplData) setSavedTemplates(tplData);
   };
 
   useEffect(() => {
@@ -139,6 +146,42 @@ export default function SettingsModal({
       fetchPropertiesAndQc();
     }
   }, [isQcManagerOpen]);
+
+  const handleTriggerIcalSync = async (specificUnitId = null) => {
+    setIsSyncingIcal(true);
+    try {
+      const payload = specificUnitId ? { unitId: specificUnitId } : {};
+      let res;
+      try {
+        res = await fetch('https://tasky-app-gilt.vercel.app/api/sync-ical', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (res.status === 404) throw new Error('Primary 404');
+      } catch {
+        res = await fetch('/api/sync-ical', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      }
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Sync failed');
+
+      alert(
+        `✅ iCal Sync Complete!\n\n` +
+        `• New Tasks Created: ${data.created}\n` +
+        `• Existing Tasks Updated: ${data.updated}\n` +
+        `• Cancelled Stays Removed: ${data.cancelled}`
+      );
+    } catch (err) {
+      alert(`iCal Sync Error: ${err.message}`);
+    } finally {
+      setIsSyncingIcal(false);
+    }
+  };
 
   const handleCreateProperty = async () => {
     if (!newPropName.trim()) return alert('Enter a property name (e.g., The Cedara).');
@@ -218,7 +261,7 @@ export default function SettingsModal({
   const handleCreateUnit = async () => {
     const parentProp = properties.find(p => p.id === selectedPropForUnit);
     if (!parentProp) return alert('Please select a parent property.');
-    if (!newUnitName.trim()) return alert('Enter a unit/room name (e.g., Mesquite (S1)).');
+    if (!newUnitName.trim()) return alert('Enter a unit/room name (e.g., Craftsman S1 - Mesquite Suite).');
 
     const finalTags = newBlueprintTagInput.trim()
       ? [...new Set([...newUnitBlueprints, newBlueprintTagInput.trim()])]
@@ -226,13 +269,18 @@ export default function SettingsModal({
 
     if (finalTags.length === 0) return alert('Add at least one Blueprint tag (e.g., Office, Studio, Balcony).');
 
+    const matchedTpl = savedTemplates.find(t => t.title === newUnitTemplateTitle);
+
     const { error } = await supabase.from('property_units').insert({
       property_id: parentProp.id,
       property_name: parentProp.name,
       unit_name: newUnitName.trim(),
       blueprint: finalTags[0],
       blueprints: finalTags,
-      ical_url: newUnitIcal.trim()
+      ical_url: newUnitIcal.trim(),
+      default_template_id: matchedTpl ? String(matchedTpl.id) : null,
+      default_template_title: newUnitTemplateTitle.trim() || 'Clean QC -',
+      default_company: matchedTpl?.company || 'Casovera'
     });
     if (error) return alert(`Error adding unit: ${error.message}`);
     setNewUnitName('');
@@ -247,6 +295,7 @@ export default function SettingsModal({
     setEditUnitBlueprints(getUnitBlueprints(unit));
     setEditBlueprintTagInput('');
     setEditUnitIcal(unit.ical_url || '');
+    setEditUnitTemplateTitle(unit.default_template_title || 'Clean QC -');
   };
 
   const handleSaveEditUnit = async (unit) => {
@@ -259,13 +308,18 @@ export default function SettingsModal({
       return alert('Unit name and at least one Blueprint tag are required.');
     }
 
+    const matchedTpl = savedTemplates.find(t => t.title === editUnitTemplateTitle);
+
     const { error } = await supabase
       .from('property_units')
       .update({
         unit_name: trimmedUnit,
         blueprint: finalTags[0],
         blueprints: finalTags,
-        ical_url: editUnitIcal.trim()
+        ical_url: editUnitIcal.trim(),
+        default_template_id: matchedTpl ? String(matchedTpl.id) : null,
+        default_template_title: editUnitTemplateTitle.trim() || 'Clean QC -',
+        default_company: matchedTpl?.company || unit.default_company || 'Casovera'
       })
       .eq('id', unit.id);
 
@@ -587,6 +641,7 @@ export default function SettingsModal({
 
   const allUnitTags = propertyUnits.flatMap(u => getUnitBlueprints(u));
   const distinctBlueprints = [...new Set(['Office', 'Studio', 'Penthouse_2B2B', 'Balcony', ...allUnitTags, ...qcRules.map(r => r.blueprint)])];
+  const templateChoices = [...new Set(['Clean QC -', 'Turnover Clean -', ...savedTemplates.map(t => t.title)])];
 
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-end p-4 z-50" onMouseDown={() => setIsSettingsOpen(false)}>
@@ -1148,21 +1203,21 @@ export default function SettingsModal({
             <div className="flex gap-2">
               <button
                 type="button"
+                onClick={() => setQcTab('properties')}
+                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition ${
+                  qcTab === 'properties' ? 'bg-[#333333] text-white border-black' : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
+                }`}
+              >
+                🏢 Properties, Units & iCal ({propertyUnits.length})
+              </button>
+              <button
+                type="button"
                 onClick={() => setQcTab('rules')}
                 className={`flex-1 py-2 text-xs font-bold rounded-lg border transition ${
                   qcTab === 'rules' ? 'bg-[#333333] text-white border-black' : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
                 }`}
               >
                 🤖 AI QC Rules & Golden Photos ({qcRules.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setQcTab('properties')}
-                className={`flex-1 py-2 text-xs font-bold rounded-lg border transition ${
-                  qcTab === 'properties' ? 'bg-[#333333] text-white border-black' : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
-                }`}
-              >
-                🏢 Properties & Units ({propertyUnits.length})
               </button>
             </div>
 
@@ -1339,6 +1394,25 @@ export default function SettingsModal({
               </div>
             ) : (
               <div className="flex-1 overflow-y-auto pr-1 flex flex-col gap-4">
+                {/* ICAL SYNC BAR */}
+                <div className="bg-purple-50 border border-purple-300 rounded-lg p-3 flex items-center justify-between gap-2 flex-wrap text-xs">
+                  <div>
+                    <span className="font-bold text-purple-950 block">📅 Automated iCal Checkout Sync</span>
+                    <span className="text-[11px] text-purple-800">
+                      Generates unassigned template tasks for checkouts within 60 days (ignores Blocked Off / Unavailable stays).
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSyncingIcal}
+                    onClick={() => handleTriggerIcalSync()}
+                    className="bg-purple-700 hover:bg-purple-800 text-white px-3.5 py-2 rounded font-bold shadow-2xs transition disabled:opacity-50 shrink-0"
+                  >
+                    {isSyncingIcal ? '⏳ Syncing Feeds...' : '⚡ Sync All iCal Feeds Now'}
+                  </button>
+                </div>
+
+                {/* ADD PARENT PROPERTY */}
                 <div className="bg-white p-4 rounded-lg border border-gray-200 flex flex-col gap-2 text-xs">
                   <span className="font-bold uppercase tracking-wider text-gray-700">+ Add Parent Property (Hotel / Office / Client)</span>
                   <div className="flex gap-2">
@@ -1366,9 +1440,10 @@ export default function SettingsModal({
                   </div>
                 </div>
 
+                {/* ADD CHILD UNIT / ROOM WITH ICAL & SWAPPABLE TEMPLATE */}
                 <div className="bg-white p-4 rounded-lg border border-gray-200 flex flex-col gap-2.5 text-xs">
                   <span className="font-bold uppercase tracking-wider text-gray-700">+ Add Child Unit / Room</span>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <select
                       value={selectedPropForUnit}
                       onChange={(e) => setSelectedPropForUnit(e.target.value)}
@@ -1382,11 +1457,23 @@ export default function SettingsModal({
                       type="text"
                       value={newUnitName}
                       onChange={(e) => setNewUnitName(e.target.value)}
-                      placeholder="Unit Name (e.g., Mesquite (S1))"
+                      placeholder="Unit Name (e.g., Craftsman S1 - Mesquite Suite)"
                       className="p-2 border border-gray-300 rounded bg-white font-bold"
                     />
+
+                    <select
+                      value={newUnitTemplateTitle}
+                      onChange={(e) => setNewUnitTemplateTitle(e.target.value)}
+                      title="Task Template to auto-create on checkout"
+                      className="p-2 border border-purple-300 rounded bg-purple-50/40 font-bold text-purple-950"
+                    >
+                      {templateChoices.map(title => (
+                        <option key={title} value={title}>Template: {title}</option>
+                      ))}
+                    </select>
                   </div>
 
+                  {/* MULTI-TAG BLUEPRINT PICKER */}
                   <div className="bg-blue-50/50 p-2.5 rounded border border-blue-200 flex flex-col gap-2">
                     <div className="flex items-center justify-between flex-wrap gap-1">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-blue-950">
@@ -1447,7 +1534,7 @@ export default function SettingsModal({
                       type="url"
                       value={newUnitIcal}
                       onChange={(e) => setNewUnitIcal(e.target.value)}
-                      placeholder="Optional .ics iCal Calendar URL (for January turnover automation)"
+                      placeholder="Paste .ics iCal Calendar URL..."
                       className="flex-1 p-2 border border-gray-300 rounded bg-white"
                     />
                     <button
@@ -1460,6 +1547,7 @@ export default function SettingsModal({
                   </div>
                 </div>
 
+                {/* GROUPED PROPERTIES & UNITS LIST */}
                 <div className="flex flex-col gap-3">
                   {properties.map(prop => {
                     const childUnits = propertyUnits.filter(u => u.property_id === prop.id || u.property_name === prop.name);
@@ -1523,6 +1611,27 @@ export default function SettingsModal({
                           </div>
                         )}
 
+                        {/* PER-PROPERTY TURNOVER CLEAN MANAGER */}
+                        <div className="flex items-center justify-between gap-2 bg-purple-50/60 px-2.5 py-1.5 rounded border border-purple-200 mb-2 flex-wrap">
+                          <span className="text-[10px] font-bold text-purple-950 uppercase tracking-wider shrink-0">
+                            🔔 Turnover Clean Manager:
+                          </span>
+                          <select
+                            value={prop.turnover_manager || ''}
+                            onChange={async (e) => {
+                              const mgr = e.target.value;
+                              setProperties(prev => prev.map(p => p.id === prop.id ? { ...p, turnover_manager: mgr } : p));
+                              await supabase.from('properties').update({ turnover_manager: mgr }).eq('id', prop.id);
+                            }}
+                            className="text-xs font-bold p-1 border border-purple-300 rounded bg-white"
+                          >
+                            <option value="">None (Silent Sync)</option>
+                            {teamMembers.map(m => (
+                              <option key={m.id} value={m.name}>{m.name}</option>
+                            ))}
+                          </select>
+                        </div>
+
                         {childUnits.length === 0 ? (
                           <p className="text-gray-400 italic">No units added under {prop.name} yet.</p>
                         ) : (
@@ -1534,20 +1643,29 @@ export default function SettingsModal({
                               if (isEditingThisUnit) {
                                 return (
                                   <div key={u.id} className="flex flex-col gap-2 bg-blue-50/50 p-2.5 rounded border border-blue-300">
-                                    <div className="flex gap-2">
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                                       <input
                                         type="text"
                                         value={editUnitName}
                                         onChange={(e) => setEditUnitName(e.target.value)}
                                         placeholder="Unit / Room Name"
-                                        className="flex-1 p-1.5 border border-gray-300 rounded bg-white font-bold"
+                                        className="p-1.5 border border-gray-300 rounded bg-white font-bold"
                                       />
+                                      <select
+                                        value={editUnitTemplateTitle}
+                                        onChange={(e) => setEditUnitTemplateTitle(e.target.value)}
+                                        className="p-1.5 border border-purple-300 rounded bg-white font-bold text-purple-950"
+                                      >
+                                        {templateChoices.map(title => (
+                                          <option key={title} value={title}>Template: {title}</option>
+                                        ))}
+                                      </select>
                                       <input
                                         type="url"
                                         value={editUnitIcal}
                                         onChange={(e) => setEditUnitIcal(e.target.value)}
                                         placeholder="Optional .ics iCal URL"
-                                        className="flex-1 p-1.5 border border-gray-300 rounded bg-white"
+                                        className="p-1.5 border border-gray-300 rounded bg-white"
                                       />
                                     </div>
 
@@ -1611,7 +1729,7 @@ export default function SettingsModal({
                               }
 
                               return (
-                                <div key={u.id} className="flex justify-between items-center bg-gray-50 px-2.5 py-1.5 rounded border border-gray-200">
+                                <div key={u.id} className="flex justify-between items-center bg-gray-50 px-2.5 py-1.5 rounded border border-gray-200 gap-2">
                                   <div className="flex items-center gap-1.5 flex-wrap">
                                     <span className="font-bold text-gray-800 mr-1">🚪 {u.unit_name}</span>
                                     {unitTags.map(tag => (
@@ -1620,12 +1738,22 @@ export default function SettingsModal({
                                       </span>
                                     ))}
                                     {u.ical_url && (
-                                      <span className="bg-purple-100 text-purple-800 px-1.5 py-0.5 rounded text-[10px] font-bold">
-                                        📅 iCal Linked
+                                      <span className="bg-purple-100 text-purple-900 px-1.5 py-0.5 rounded text-[10px] font-bold">
+                                        📅 iCal ({u.default_template_title || 'Clean QC -'})
                                       </span>
                                     )}
                                   </div>
                                   <div className="flex items-center gap-3 shrink-0">
+                                    {u.ical_url && (
+                                      <button
+                                        type="button"
+                                        disabled={isSyncingIcal}
+                                        onClick={() => handleTriggerIcalSync(u.id)}
+                                        className="text-purple-700 font-bold hover:underline"
+                                      >
+                                        Sync
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => handleStartEditUnit(u)}

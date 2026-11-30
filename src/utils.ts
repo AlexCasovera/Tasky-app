@@ -285,7 +285,8 @@ export const mapToDb = (t) => {
     unit_name: t.unitName || '',
     require_ai_qc: Boolean(t.requireAiQc),
     ai_qc_status: t.aiQcStatus || 'none',
-    ai_qc_results: t.aiQcResults || {}
+    ai_qc_results: t.aiQcResults || {},
+    task_type: t.taskType || 'general',
   };
 };
 
@@ -340,6 +341,7 @@ export const mapFromDb = (r) => {
     unitName: r.unit_name || '',
     requireAiQc: Boolean(r.require_ai_qc),
     aiQcStatus: r.ai_qc_status || 'none',
+    taskType: r.task_type || 'general',
     aiQcResults: typeof r.ai_qc_results === 'string' ? JSON.parse(r.ai_qc_results) : (r.ai_qc_results || {})
   };
 };

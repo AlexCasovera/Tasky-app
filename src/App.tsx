@@ -2165,6 +2165,11 @@ export default function App() {
 
     return (
       <div className="flex items-center gap-1 flex-wrap">
+        {(task.taskType === 'turnover' || task.icalUnitId) && (
+  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-100 text-teal-900 border border-teal-300 uppercase">
+    🛏️ Turnover
+  </span>
+)}
         {isPaused && (
           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-700 text-white shadow-2xs uppercase">
             ⏸️ Paused
