@@ -164,13 +164,7 @@ export default function SettingsModal({
     setIsSyncingIcal(true);
     try {
       const payload = specificUnitId ? { unitId: specificUnitId } : {};
-      const isLocalDev =
-        window.location.hostname.includes('github.dev') ||
-        window.location.hostname === 'localhost';
-
-      const endpoint = isLocalDev
-        ? 'https://tasky-app-gilt.vercel.app/api/sync-ical'
-        : '/api/sync-ical';
+      const endpoint = 'https://tasky-app-gilt.vercel.app/api/sync-ical';
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -514,7 +508,7 @@ export default function SettingsModal({
     if (error) {
       alert(`Error saving Slack ID: ${error.message}`);
     } else {
-      setTeamMembers(prev => prev.map(m => m.id === loggedInUserObj.id ? { ...m, slackUserId: cleanId } : m));
+      setTeamMembers(prev => prev.map(m => m.id === loggedInUserObj?.id ? { ...m, slackUserId: cleanId } : m));
       setDispatchStatusMessage('✓ Slack ID saved successfully');
     }
     setIsSavingSlackId(false);
@@ -539,7 +533,7 @@ export default function SettingsModal({
     try {
       let response;
       try {
-        response = await fetch('https://tasky-app-5gkh-alpha.vercel.app/api/dispatch', {
+        response = await fetch('https://tasky-app-gilt.vercel.app/api/dispatch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)

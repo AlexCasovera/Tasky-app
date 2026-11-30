@@ -138,6 +138,14 @@ async function notifyUser(supabase, targetName, type, bellText, pushTitle, pushB
 }
 
 export default async function handler(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+
   if (req.method !== 'POST' && req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
@@ -386,7 +394,6 @@ export default async function handler(req, res) {
         }
       }
 
-      // Auto-cancel uncompleted future tasks whose reservation disappeared from the feed
       for (const existing of existingTasks || []) {
         if (
           existing.status !== 'completed' &&
@@ -432,7 +439,6 @@ export default async function handler(req, res) {
       });
     }
 
-    // Send ONE batched summary notification per Turnover Manager for newly assigned turnovers
     for (const [managerName, items] of managerNewBookings.entries()) {
       const summaryText =
         items.length === 1
