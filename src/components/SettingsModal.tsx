@@ -169,7 +169,7 @@ export default function SettingsModal({
         window.location.hostname === 'localhost';
 
       const endpoint = isLocalDev
-        ? 'https://tasky-app-5gkh-alpha.vercel.app/api/sync-ical'
+        ? 'https://tasky-app-gilt.vercel.app/api/sync-ical'
         : '/api/sync-ical';
 
       const res = await fetch(endpoint, {
