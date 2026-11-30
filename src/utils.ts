@@ -84,14 +84,12 @@ const saveSubscriptionToProfile = async (userName: string, subscription: any) =>
 
   let existingList = Array.isArray(profile.push_subscriptions) ? [...profile.push_subscriptions] : [];
 
-  // Preserve legacy single subscription if not already in the array
   if (profile.push_subscription?.endpoint && !existingList.some(s => s?.endpoint === profile.push_subscription.endpoint)) {
     existingList.push(profile.push_subscription);
   }
 
-  // Replace existing entry for this device endpoint or append new device
   const filtered = existingList.filter(s => s?.endpoint && s.endpoint !== subJson.endpoint);
-  const updatedList = [...filtered, subJson].slice(-6); // Cap at 6 devices per user
+  const updatedList = [...filtered, subJson].slice(-6);
 
   const { error: updateErr } = await supabase
     .from('profiles')
@@ -142,7 +140,6 @@ export const enableNativePush = async (userName: string) => {
   }
 };
 
-// Silently auto-heals dropped/rotated iOS push subscriptions when the app opens
 export const syncPushSubscriptionSilently = async (userName: string) => {
   if (!userName) return;
   if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return;
@@ -154,7 +151,6 @@ export const syncPushSubscriptionSilently = async (userName: string) => {
 
     let subscription = await registration.pushManager.getSubscription();
 
-    // If iOS cleared or dropped the subscription while permission is still granted, silently re-subscribe
     if (!subscription) {
       subscription = await registration.pushManager.subscribe({
         userVisibleOnly: true,
@@ -251,6 +247,7 @@ export const mapToDb = (t) => {
     assignees: t.assignees || [],
     date: t.date || null,
     date_scheduled: t.date || null,
+    end_date: t.endDate || null,
     start_time: t.startTime || null,
     end_time: t.endTime || null,
     start_hour: t.startHour ?? null,
@@ -305,6 +302,7 @@ export const mapFromDb = (r) => {
     company: r.company || '',
     assignees: r.assignees || [],
     date: r.date || r.date_scheduled || '',
+    endDate: r.end_date || null,
     startTime: r.start_time,
     endTime: r.end_time,
     startHour: r.start_hour ? Number(r.start_hour) : null,

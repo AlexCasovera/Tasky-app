@@ -56,7 +56,6 @@ export default function App() {
       }
     });
 
-    // Pause background refresh timers when iOS suspends the PWA; resume cleanly on wake
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         supabase.auth.startAutoRefresh();
@@ -67,7 +66,6 @@ export default function App() {
 
     document.addEventListener('visibilitychange', handleVisibility);
 
-    // Ask iOS/Safari to protect localStorage from automatic eviction
     if (navigator.storage && navigator.storage.persist) {
       navigator.storage.persist().catch(() => {});
     }
@@ -187,20 +185,21 @@ export default function App() {
   }, [session]);
 
   const currentUserName = currentProfile?.name || session?.user?.email?.split('@')[0] || '';
+
   useEffect(() => {
-  if (!session || !currentUserName) return;
+    if (!session || !currentUserName) return;
 
-  syncPushSubscriptionSilently(currentUserName);
+    syncPushSubscriptionSilently(currentUserName);
 
-  const handleVisibilityChange = () => {
-    if (document.visibilityState === 'visible') {
-      syncPushSubscriptionSilently(currentUserName);
-    }
-  };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncPushSubscriptionSilently(currentUserName);
+      }
+    };
 
-  document.addEventListener('visibilitychange', handleVisibilityChange);
-  return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-}, [session, currentUserName]);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, [session, currentUserName]);
 
   const fetchGlobalRequests = async () => {
     if (!session || companiesData.length === 0) return;
@@ -550,6 +549,7 @@ export default function App() {
       aiQcStatus: d.ai_qc_status || 'none',
       aiQcResults: typeof d.ai_qc_results === 'string' ? JSON.parse(d.ai_qc_results) : (d.ai_qc_results || {}),
       inProgressDates: d.in_progress_dates || [],
+      pausedDates: d.paused_dates || [],
       createdBy: d.created_by || ''
     };
   };
@@ -968,6 +968,7 @@ export default function App() {
           ...targetTask,
           id: generateTaskId(),
           date: targetDate,
+          endDate: null,
           assignees: targetMemberName ? [targetMemberName] : (targetTask.assignees || []),
           startHour: startDec,
           duration: dur,
@@ -1361,6 +1362,7 @@ export default function App() {
       company: taskCompany,
       assignees: selectedAssignees,
       date: taskDate,
+      endDate: null,
       startTime: hasSpecificTime ? startTime : null,
       endTime: hasSpecificTime ? endTime : null,
       startHour: hasSpecificTime ? startDec : null,
@@ -1378,6 +1380,7 @@ export default function App() {
       completedDates: [],
       exceptionDates: [],
       inProgressDates: [],
+      pausedDates: [],
       createdBy: currentUserName,
       chainedSteps: chainedSteps.filter(s => s.title.trim() !== ''),
       type: hasSpecificTime ? 'timed' : 'flexible',
@@ -1421,6 +1424,7 @@ export default function App() {
       require_ai_qc: newTask.requireAiQc,
       ai_qc_status: newTask.aiQcStatus,
       in_progress_dates: [],
+      paused_dates: [],
       created_by: currentUserName
     };
 
@@ -1747,15 +1751,18 @@ export default function App() {
           : [...(t.comments || []), completionNote];
 
         const cleanedInProgress = (t.inProgressDates || []).filter(d => d !== selectedInstanceDate);
+        const cleanedPaused = (t.pausedDates || []).filter(d => d !== selectedInstanceDate);
 
         if (t.recurrenceType === 'once') {
-          return { ...t, status: 'completed', isOverdue: false, inProgressDates: [], completedDates: [todayStrForCompletion], comments: newComments };
+          return { ...t, status: 'completed', isOverdue: false, inProgressDates: [], pausedDates: [], completedDates: [todayStrForCompletion], comments: newComments };
         } else {
           const updatedCompletedDates = [...new Set([...(t.completedDates || []), selectedInstanceDate])];
+          const nextStatus = cleanedInProgress.length > 0 ? 'in_progress' : (cleanedPaused.length > 0 ? 'paused' : 'pending');
           return {
             ...t,
-            status: cleanedInProgress.length > 0 ? 'in_progress' : 'pending',
+            status: nextStatus,
             inProgressDates: cleanedInProgress,
+            pausedDates: cleanedPaused,
             completedDates: updatedCompletedDates,
             isOverdue: false,
             comments: newComments
@@ -1789,6 +1796,7 @@ export default function App() {
         company: selectedTask.company,
         assignees: [completionPrompt.assignee],
         date: targetDate,
+        endDate: null,
         startTime: null,
         endTime: null,
         startHour: null,
@@ -1806,6 +1814,7 @@ export default function App() {
         completedDates: [],
         exceptionDates: [],
         inProgressDates: [],
+        pausedDates: [],
         createdBy: currentUserName,
         chainedSteps: [],
         type: 'flexible',
@@ -1850,9 +1859,11 @@ export default function App() {
         ...selectedTask,
         id: generateTaskId(),
         date: nextDueDate,
+        endDate: null,
         completedDates: [],
         exceptionDates: [],
         inProgressDates: [],
+        pausedDates: [],
         status: 'pending',
         isOverdue: false,
         aiQcStatus: selectedTask.requireAiQc ? 'pending' : 'none',
@@ -1874,6 +1885,7 @@ export default function App() {
         company: selectedTask.company,
         assignees: stepAssignees,
         date: targetDate,
+        endDate: null,
         startTime: '09:00',
         endTime: '10:00',
         startHour: 9,
@@ -1891,6 +1903,7 @@ export default function App() {
         completedDates: [],
         exceptionDates: [],
         inProgressDates: [],
+        pausedDates: [],
         createdBy: currentUserName,
         chainedSteps: selectedTask.chainedSteps.slice(1),
         type: 'timed',
@@ -1983,24 +1996,85 @@ export default function App() {
     setSelectedTask(prev => ({ ...prev, comments: [...(prev.comments || []), noteText] }));
   };
 
-  const handleReopenTask = async (id) => {
-    const reopenNote = `⏪ Task reopened by ${currentUserName} [${getCurrentTimestamp()}]`;
+  const handleReopenTask = async (id, mode = 'single') => {
+    const target = tasks.find(t => t.id === id);
+    if (!target) return;
 
-    const updated = tasks.map(t => {
-      if (t.id === id) {
-        if (t.recurrenceType === 'once') {
-          return { ...t, status: 'pending', completedDates: [], comments: [...(t.comments || []), reopenNote] };
-        }
-        return { ...t, completedDates: (t.completedDates || []).filter(d => d !== selectedInstanceDate), comments: [...(t.comments || []), reopenNote] };
-      }
-      return t;
-    });
+    const instanceDate = selectedInstanceDate || target.date;
 
-    setTasks(updated);
-    const target = updated.find(t => t.id === id);
-    if (target) {
-      await supabase.from('tasks').update(mapToDb(target)).eq('id', id);
+    // 1. One-time task: reset directly to pending
+    if (target.recurrenceType === 'once') {
+      const reopenNote = `⏪ Task reopened by ${currentUserName} [${getCurrentTimestamp()}]`;
+      const updatedOnce = {
+        ...target,
+        status: 'pending',
+        completedDates: [],
+        comments: [...(target.comments || []), reopenNote]
+      };
+      setTasks(prev => prev.map(t => t.id === id ? updatedOnce : t));
+      await supabase.from('tasks').update(mapToDb(updatedOnce)).eq('id', id);
+      setSelectedTask(null);
+      return;
     }
+
+    // 2. Ended recurring series & user wants ONLY this single occurrence reopened:
+    // If the date falls after endDate, spin off a standalone one-time task so it appears active without restarting future dates.
+    if (mode === 'single' && target.endDate && instanceDate > target.endDate) {
+      const reopenNote = `⏪ Single occurrence (${instanceDate}) reopened from ended series by ${currentUserName} [${getCurrentTimestamp()}]`;
+      const standaloneReopened = {
+        ...target,
+        id: generateTaskId(),
+        date: instanceDate,
+        endDate: null,
+        recurrenceType: 'once',
+        activeDays: [],
+        status: 'pending',
+        completedDates: [],
+        exceptionDates: [],
+        inProgressDates: [],
+        pausedDates: [],
+        parentTaskId: target.id,
+        parentTaskTitle: target.title,
+        parentInstanceDate: instanceDate,
+        comments: [...(target.comments || []), reopenNote]
+      };
+
+      const updatedMaster = {
+        ...target,
+        completedDates: (target.completedDates || []).filter(d => d !== instanceDate),
+        comments: [...(target.comments || []), reopenNote]
+      };
+
+      setTasks(prev => [standaloneReopened, ...prev.map(t => t.id === id ? updatedMaster : t)]);
+      await supabase.from('tasks').update(mapToDb(updatedMaster)).eq('id', id);
+      await supabase.from('tasks').insert(mapToDb(standaloneReopened));
+      setSelectedTask(null);
+      return;
+    }
+
+    // 3. Standard recurring reopen OR "Reopen & Restart Series"
+    const shouldRestartSeries = mode === 'restart_series';
+    const reopenNote = shouldRestartSeries
+      ? `🔄 Occurrence (${instanceDate}) reopened & recurring series restarted by ${currentUserName} [${getCurrentTimestamp()}]`
+      : `⏪ Occurrence (${instanceDate}) reopened by ${currentUserName} [${getCurrentTimestamp()}]`;
+
+    const updatedRecurring = {
+      ...target,
+      endDate: shouldRestartSeries ? null : target.endDate,
+      completedDates: (target.completedDates || []).filter(d => d !== instanceDate),
+      exceptionDates: (target.exceptionDates || []).filter(d => d !== instanceDate),
+      comments: [...(target.comments || []), reopenNote]
+    };
+
+    setTasks(prev => prev.map(t => t.id === id ? updatedRecurring : t));
+    await supabase
+      .from('tasks')
+      .update({
+        ...mapToDb(updatedRecurring),
+        end_date: shouldRestartSeries ? null : (target.endDate || null)
+      })
+      .eq('id', id);
+
     setSelectedTask(null);
   };
 
@@ -2291,7 +2365,7 @@ export default function App() {
           );
         })()}
 
-        {/* GLOBAL PENDING REQUESTS BANNER (ONLY VISIBLE TO THE ASSIGNED INVENTORY/SUPPLY MANAGER) */}
+        {/* GLOBAL PENDING REQUESTS BANNER */}
         {currentView !== 'inventory' && (() => {
           const managedCompanies = (companiesData || [])
             .filter(c => c.inventory_manager === currentUserName)

@@ -17,6 +17,7 @@ export default function TaskInspectorModal({
   const [propertyUnits, setPropertyUnits] = useState([]);
   const [isPausingTask, setIsPausingTask] = useState(false);
   const [eodPauseReason, setEodPauseReason] = useState('');
+  const [showReopenSeriesPrompt, setShowReopenSeriesPrompt] = useState(false);
 
   useEffect(() => {
     if (!selectedTask) return;
@@ -25,6 +26,7 @@ export default function TaskInspectorModal({
     setRuleBypassNotes({});
     setIsPausingTask(false);
     setEodPauseReason('');
+    setShowReopenSeriesPrompt(false);
 
     if (selectedTask.requireAiQc && selectedTask.propertyName && selectedTask.unitName) {
       loadUnitRules(selectedTask.propertyName, selectedTask.unitName);
@@ -387,6 +389,7 @@ export default function TaskInspectorModal({
   };
 
   const completedRuleCount = unitQcRules.filter(r => ['passed', 'bypassed'].includes(qcResultsMap[r.id]?.status)).length;
+  const isEndedRecurringSeries = selectedTask.recurrenceType !== 'once' && Boolean(selectedTask.endDate);
 
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 z-50" onMouseDown={() => setSelectedTask(null)}>
@@ -402,6 +405,11 @@ export default function TaskInspectorModal({
               {selectedTask.propertyName && (
                 <span className="text-[10px] bg-blue-100 text-blue-900 px-2 py-0.5 rounded font-bold">
                   🏨 {selectedTask.propertyName}{selectedTask.unitName ? ` — ${selectedTask.unitName}` : ''}
+                </span>
+              )}
+              {isEndedRecurringSeries && (
+                <span className="bg-gray-700 text-white text-[10px] font-bold px-2 py-0.5 rounded uppercase">
+                  🛑 Series Ended ({selectedTask.endDate})
                 </span>
               )}
               {isCurrentInstanceInProgress && (
@@ -446,7 +454,7 @@ export default function TaskInspectorModal({
               </span>
             </div>
 
-            {/* 3-STATE EXECUTION STATUS CONTROLS (NOT STARTED / IN PROGRESS / PAUSED) */}
+            {/* 3-STATE EXECUTION STATUS CONTROLS */}
             {(canUseInProgress || isCurrentInstanceInProgress || isCurrentInstancePaused) && !isCurrentInstanceCompleted && (
               <div className={`p-3 rounded-lg border flex flex-col gap-2.5 ${
                 isCurrentInstancePaused
@@ -714,7 +722,6 @@ export default function TaskInspectorModal({
                             </div>
                           </div>
 
-                          {/* DEDICATED DRAG-AND-DROP + MOBILE CAMERA/GALLERY DROPZONE */}
                           {!isCurrentInstanceCompleted && (
                             <label
                               className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-dashed cursor-pointer transition ${
@@ -765,7 +772,6 @@ export default function TaskInspectorModal({
                             </label>
                           )}
 
-                          {/* SUBMITTED PHOTO THUMBNAIL + AI FEEDBACK */}
                           {(rState.imageUrl || rState.feedback) && (
                             <div className={`flex items-start gap-2.5 p-2 rounded border text-xs ${
                               isPassed
@@ -796,7 +802,6 @@ export default function TaskInspectorModal({
                             </div>
                           )}
 
-                          {/* 2-FAIL BYPASS ESCALATION PER ITEM */}
                           {!isCurrentInstanceCompleted && failCount >= 2 && !isPassed && !isBypassed && (
                             <div className="bg-amber-100/80 border border-amber-400 p-2 rounded flex flex-col gap-1.5 text-xs">
                               <span className="font-bold text-amber-950">
@@ -917,7 +922,6 @@ export default function TaskInspectorModal({
               )}
             </div>
 
-            {/* UNIVERSAL ATTACHMENTS & GENERAL PROOF OF WORK */}
             {!isCurrentInstanceCompleted && (
               <div 
                 className={`bg-white p-3 rounded border border-dashed transition flex justify-between items-center my-1 relative ${isDraggingFile ? 'border-blue-500 bg-blue-50' : 'border-amber-300'}`}
@@ -972,6 +976,51 @@ export default function TaskInspectorModal({
                     placeholder="Type follow-up details..." 
                     className="flex-1 p-2 text-xs border border-gray-200 rounded focus:outline-none" />
                   <button onClick={() => handleAppendNote(selectedTask.id)} className="bg-green-700 text-white px-3 py-1 rounded text-xs font-bold hover:bg-green-800 transition">Add Note</button>
+                </div>
+              </div>
+            )}
+
+            {/* REOPEN OPTIONS BANNER FOR ENDED RECURRING SERIES */}
+            {userRole === 'admin' && isCurrentInstanceCompleted && showReopenSeriesPrompt && (
+              <div className="bg-amber-50 border-2 border-amber-400 rounded-lg p-3.5 flex flex-col gap-2.5 animate-fade-in">
+                <div className="flex justify-between items-start gap-2">
+                  <div>
+                    <h4 className="font-bold text-xs uppercase tracking-wider text-amber-950">
+                      🔄 Reopen Ended Recurring Task
+                    </h4>
+                    <p className="text-xs text-amber-900 mt-0.5">
+                      This recurring series was ended ({selectedTask.endDate}). Do you want to reopen <strong>just the {selectedInstanceDate} occurrence</strong>, or also <strong>restart the recurring series</strong> from here?
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowReopenSeriesPrompt(false)}
+                    className="text-amber-800 hover:text-black font-bold text-xs"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowReopenSeriesPrompt(false);
+                      handleReopenTask(selectedTask.id, 'single');
+                    }}
+                    className="bg-white hover:bg-amber-100 text-amber-950 border border-amber-400 px-3 py-1.5 rounded text-xs font-bold transition"
+                  >
+                    1️⃣ Reopen Just This Task ({selectedInstanceDate})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowReopenSeriesPrompt(false);
+                      handleReopenTask(selectedTask.id, 'restart_series');
+                    }}
+                    className="bg-amber-800 hover:bg-amber-900 text-white px-3 py-1.5 rounded text-xs font-bold transition"
+                  >
+                    🔄 Reopen & Restart Recurring Series
+                  </button>
                 </div>
               </div>
             )}
@@ -1191,18 +1240,100 @@ export default function TaskInspectorModal({
 
         <div className="flex justify-between items-center pt-3 border-t border-gray-300 mt-2">
           {userRole === 'admin' && !isCurrentInstanceCompleted && (
-            <div className="flex gap-2">
+            <div className="flex items-center gap-3 flex-wrap">
               <button onClick={() => setIsEditing(!isEditing)} className="text-xs text-blue-700 font-bold hover:underline">
                 {isEditing ? 'Cancel Edit' : 'Full Edit Settings'}
               </button>
-              <button onClick={() => handleDeleteTask(selectedTask.id)} className="text-xs text-red-600 font-bold hover:underline">
-                Delete Task
+
+              {selectedTask.recurrenceType !== 'once' && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const anchorDateStr = selectedInstanceDate || formatDateKey(new Date());
+                    if (!window.confirm(`End occurrences of "${selectedTask.title}" from ${anchorDateStr} onward?\n\nOccurrences before ${anchorDateStr} and all past completed history will stay intact.`)) {
+                      return;
+                    }
+
+                    const [y, m, d] = anchorDateStr.split('-').map(Number);
+                    const cutoffDate = new Date(y, m - 1, d);
+                    cutoffDate.setDate(cutoffDate.getDate() - 1);
+                    const cutoffDateStr = formatDateKey(cutoffDate);
+
+                    const endNote = `🛑 Recurring series ended starting ${anchorDateStr} by ${currentUserName} [${getCurrentTimestamp()}] (Active through ${cutoffDateStr})`;
+
+                    const updatedTask = {
+                      ...selectedTask,
+                      endDate: cutoffDateStr,
+                      comments: [...(selectedTask.comments || []), endNote]
+                    };
+
+                    const { error } = await supabase
+                      .from('tasks')
+                      .update({
+                        ...mapToDb(updatedTask),
+                        end_date: cutoffDateStr
+                      })
+                      .eq('id', selectedTask.id);
+
+                    if (error) {
+                      alert(`Error ending recurring series: ${error.message}`);
+                      return;
+                    }
+
+                    setTasks(prev => prev.map(t => t.id === selectedTask.id ? updatedTask : t));
+
+                    (selectedTask.assignees || []).forEach(assigneeName => {
+                      dispatchNotification(
+                        'userName',
+                        assigneeName,
+                        'delete',
+                        `🛑 Series Ended: "${selectedTask.title}" stopped from ${anchorDateStr} onward (prior dates kept)`,
+                        '🛑 Recurring Task Ended',
+                        `"${selectedTask.title}" has been ended starting ${anchorDateStr}.`,
+                        null,
+                        null
+                      );
+                    });
+
+                    setSelectedTask(null);
+                  }}
+                  className="text-xs text-amber-800 font-bold hover:underline"
+                >
+                  🛑 End Series (Keep History)
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  const msg = selectedTask.recurrenceType !== 'once'
+                    ? `⚠️ Permanently delete "${selectedTask.title}" AND erase all past completed history/notes?\n\nClick Cancel if you want to use "End Series (Keep History)" instead.`
+                    : `Delete "${selectedTask.title}"?`;
+                  if (window.confirm(msg)) {
+                    handleDeleteTask(selectedTask.id);
+                  }
+                }}
+                className="text-xs text-red-600 font-bold hover:underline"
+              >
+                {selectedTask.recurrenceType !== 'once' ? 'Delete All History' : 'Delete Task'}
               </button>
             </div>
           )}
 
-          {userRole === 'admin' && isCurrentInstanceCompleted && (
-            <button onClick={() => handleReopenTask(selectedTask.id)} className="text-xs text-amber-700 font-bold hover:underline">Reopen Occurrence</button>
+          {userRole === 'admin' && isCurrentInstanceCompleted && !showReopenSeriesPrompt && (
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedTask.recurrenceType !== 'once' && selectedTask.endDate) {
+                  setShowReopenSeriesPrompt(true);
+                } else {
+                  handleReopenTask(selectedTask.id, 'single');
+                }
+              }}
+              className="text-xs text-amber-700 font-bold hover:underline"
+            >
+              Reopen Occurrence
+            </button>
           )}
           
           <div className="flex gap-2 ml-auto">
