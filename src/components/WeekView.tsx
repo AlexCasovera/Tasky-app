@@ -1,5 +1,6 @@
 // @ts-nocheck
 import React from 'react';
+import { getCompanyBadgeStyle } from '../utils';
 
 export default function WeekView({
   daysOfWeek,
@@ -79,9 +80,23 @@ export default function WeekView({
                         onDragEnd={handleDragEnd}
                         onClick={() => handleOpenModal(task, dateStr)}
                         style={{ backgroundColor: member.color }}
-                        className={`text-white text-[9px] font-semibold px-1.5 py-0.5 rounded truncate shadow-sm ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''}`}
+                        className={`text-white text-[9px] font-semibold px-1.5 py-1 rounded shadow-sm flex flex-col gap-0.5 ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''}`}
                       >
-                        {task.title}
+                        <span className="truncate font-bold">{task.title}</span>
+                        {(task.company || task.templateName) && (
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {task.company && (
+                              <span className={`text-[8px] font-bold px-1 py-0.2 rounded border leading-tight ${getCompanyBadgeStyle(task.company)}`}>
+                                {task.company}
+                              </span>
+                            )}
+                            {task.templateName && (
+                              <span className="text-[8px] font-bold px-1 py-0.2 rounded bg-white/95 text-gray-800 border border-gray-300 leading-tight">
+                                📋 {task.templateName}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -175,7 +190,7 @@ export default function WeekView({
                           />
                         )}
 
-                        <div>
+                        <div className="flex flex-col gap-0.5 min-w-0">
                           <div className="flex justify-between items-center text-[10px] font-bold leading-tight">
                             <span className="truncate">{task.title}</span>
                             {isTaskPastDue(task) ? (
@@ -184,6 +199,22 @@ export default function WeekView({
                               isFlex && <span className="bg-black/30 px-0.5 rounded text-[7px] shrink-0">ALL-DAY</span>
                             )}
                           </div>
+
+                          {(task.company || task.templateName) && (
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {task.company && (
+                                <span className={`text-[8px] font-bold px-1 py-0.2 rounded border leading-tight truncate max-w-full ${getCompanyBadgeStyle(task.company)}`}>
+                                  {task.company}
+                                </span>
+                              )}
+                              {task.templateName && (
+                                <span className="text-[8px] font-bold px-1 py-0.2 rounded bg-white/95 text-gray-800 border border-gray-300 leading-tight truncate max-w-full">
+                                  📋 {task.templateName}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
                           <span className="text-[9px] opacity-80 font-mono block truncate">{task.timeLabel}</span>
                         </div>
                         <span className="text-[8px] bg-black/20 px-1 rounded truncate w-max mt-auto">{(task.assignees || []).join(', ')}</span>

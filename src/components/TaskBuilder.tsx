@@ -81,7 +81,7 @@ export default function TaskBuilder({
       const tmpl = (!error && freshTmpl) ? freshTmpl : templates.find(t => String(t.id) === String(templateId));
       if (!tmpl) return;
 
-      if (tmpl.title !== undefined && typeof setTaskTitle === 'function') setTaskTitle(tmpl.title || '');
+      if (typeof setTaskTitle === 'function') setTaskTitle(tmpl.title || '');
       if (tmpl.description !== undefined && typeof setTaskDesc === 'function') setTaskDesc(tmpl.description || '');
       if (tmpl.company !== undefined && typeof setTaskCompany === 'function') setTaskCompany(tmpl.company || '');
       if (tmpl.priority !== undefined && typeof setTaskPriority === 'function') setTaskPriority(tmpl.priority || 'Standard');
@@ -147,11 +147,13 @@ export default function TaskBuilder({
   };
 
   const handleSaveAsTemplate = async () => {
-    if (!taskTitle.trim()) {
-      return alert('Please enter a task title first before saving as a template.');
+    const templateName = window.prompt(
+      'Enter a Template Name (e.g., "Turnover Clean", "Clean QC"):\n\n(Note: Task Title can be left blank if it will be filled in automatically by iCal sync.)',
+      taskTitle.trim()
+    );
+    if (!templateName || !templateName.trim()) {
+      return alert('A Template Name is required to save a template.');
     }
-    const templateName = window.prompt('Enter a template name (e.g., "Regular Maintenance", "Cleaning Checklist"):', taskTitle);
-    if (!templateName || !templateName.trim()) return;
 
     const startDec = timeToDecimal ? timeToDecimal(startTime) : null;
     const endDec = timeToDecimal ? timeToDecimal(endTime) : null;
@@ -168,7 +170,7 @@ export default function TaskBuilder({
     const newTemplate = {
       id: `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       name: templateName.trim(),
-      title: taskTitle,
+      title: (taskTitle || '').trim(),
       description: taskDesc,
       company: taskCompany,
       priority: taskPriority,
@@ -199,14 +201,14 @@ export default function TaskBuilder({
     } else {
       await fetchTemplates();
       setSelectedTemplateId(newTemplate.id);
-      alert(`Template "${templateName}" saved with ${validChecklist.length} checklist item(s)!`);
+      alert(`Template "${templateName.trim()}" saved with ${validChecklist.length} checklist item(s)!`);
     }
   };
 
   const handleDeleteTemplate = async (templateId) => {
     const tmpl = templates.find(t => String(t.id) === String(templateId));
     if (!tmpl) return;
-    if (!window.confirm(`Are you sure you want to delete the "${tmpl.name}" template?`)) return;
+    if (!window.confirm(`Are you sure you want to delete the "${tmpl.name || tmpl.title}" template?`)) return;
 
     const { error } = await supabase.from('task_templates').delete().eq('id', templateId);
     if (error) {
@@ -220,6 +222,9 @@ export default function TaskBuilder({
   const filteredUnitsForSelectedProp = propertyUnits.filter(u => u.property_name === propertyName);
 
   const handleValidateAndDeploy = () => {
+    if (!taskTitle || !taskTitle.trim()) {
+      return alert('Please provide a task title before deploying a task.');
+    }
     if (requireAiQc && (!propertyName || !unitName)) {
       return alert('Please select both a Property and a Unit/Room for AI Photo QC verification.');
     }
@@ -264,8 +269,10 @@ export default function TaskBuilder({
       <div className="flex gap-8 h-full">
         <div className="w-1/2 flex flex-col gap-5 border-r border-gray-300 pr-8">
           <div>
-            <label className="block text-sm font-bold text-gray-700 mb-1">Task Title</label>
-            <input type="text" value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} placeholder="e.g., Service Espresso Machine" className="w-full px-4 py-2 rounded border border-gray-300 focus:outline-none focus:ring-2 focus:ring-[#A9B1A6]" />
+            <label className="block text-sm font-bold text-gray-700 mb-1">
+              Task Title <span className="text-[11px] font-normal text-gray-500">(Required to deploy; optional when saving a template)</span>
+            </label>
+            <input type="text" value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} placeholder="e.g., Service Espresso Machine (or leave blank for iCal templates)" className="w-full px-4 py-2 rounded border border-gray-300 focus:outline-none focus:ring-2 focus:ring-[#A9B1A6]" />
           </div>
           
           <div>

@@ -1,5 +1,6 @@
 // @ts-nocheck
 import React from 'react';
+import { getCompanyBadgeStyle } from '../utils';
 
 export default function MonthView({
   daysOfWeek,
@@ -46,7 +47,7 @@ export default function MonthView({
               <span className={`text-xs font-bold p-1 ${isTodayCell ? 'bg-[#A9B1A6] text-white rounded-full w-5 h-5 flex items-center justify-center' : 'text-gray-500'}`}>
                 {cellDate.getDate()}
               </span>
-              <div className="flex flex-col gap-1 mt-1 overflow-y-auto max-h-24">
+              <div className="flex flex-col gap-1.5 mt-1 overflow-y-auto max-h-36">
                 {pendingDayTasks.map(task => {
                   const member = getMemberConfig(task.assignees && task.assignees[0]);
                   return (
@@ -57,13 +58,30 @@ export default function MonthView({
                       onDragEnd={handleDragEnd}
                       onClick={() => handleOpenModal(task, dateStr)}
                       style={{ backgroundColor: member.color }}
-                      className={`text-white text-[10px] font-semibold p-1 rounded truncate ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:opacity-90 shadow-2xs flex items-center justify-between ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''} ${isCurrentMonthCell ? 'opacity-100' : 'opacity-40 grayscale'}`}>
-                      <span className="truncate">{task.title}</span>
-                      <div className="flex items-center gap-0.5">
-                        {isTaskPastDue(task) && <span className="text-[8px] bg-red-600 px-0.5 rounded font-bold">!</span>}
-                        {task.recurrenceType === 'completion' && <span className="text-[8px] bg-black/20 px-0.5 rounded">🔄</span>}
-                        {task.recurrenceType === 'fixed' && <span className="text-[8px] bg-black/20 px-0.5 rounded font-mono">↻</span>}
+                      className={`text-white text-[10px] font-semibold p-1.5 rounded ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:opacity-90 shadow-2xs flex flex-col gap-1 ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''} ${isCurrentMonthCell ? 'opacity-100' : 'opacity-40 grayscale'}`}>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="truncate font-bold leading-tight">{task.title}</span>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {isTaskPastDue(task) && <span className="text-[8px] bg-red-600 px-0.5 rounded font-bold">!</span>}
+                          {task.recurrenceType === 'completion' && <span className="text-[8px] bg-black/20 px-0.5 rounded">🔄</span>}
+                          {task.recurrenceType === 'fixed' && <span className="text-[8px] bg-black/20 px-0.5 rounded font-mono">↻</span>}
+                        </div>
                       </div>
+
+                      {(task.company || task.templateName) && (
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {task.company && (
+                            <span className={`text-[8px] font-bold px-1.5 py-0.2 rounded border leading-tight truncate max-w-full ${getCompanyBadgeStyle(task.company)}`}>
+                              {task.company}
+                            </span>
+                          )}
+                          {task.templateName && (
+                            <span className="text-[8px] font-bold px-1.5 py-0.2 rounded bg-white/95 text-gray-800 border border-gray-300 leading-tight truncate max-w-full">
+                              📋 {task.templateName}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -72,8 +90,13 @@ export default function MonthView({
                   <div 
                     key={`completed-${task.id}-${dateStr}`}
                     onClick={() => handleOpenModal(task, dateStr)}
-                    className={`bg-gray-200 text-gray-500 line-through text-[10px] font-semibold p-1 rounded truncate cursor-pointer flex items-center justify-between ${isCurrentMonthCell ? 'opacity-75 hover:opacity-90' : 'opacity-30'}`}>
+                    className={`bg-gray-200 text-gray-500 line-through text-[10px] font-semibold p-1.5 rounded cursor-pointer flex flex-col gap-1 ${isCurrentMonthCell ? 'opacity-75 hover:opacity-90' : 'opacity-30'}`}>
                     <span className="truncate">✓ {task.title}</span>
+                    {task.company && (
+                      <span className="text-[8px] font-bold px-1.5 py-0.2 rounded bg-white/80 text-gray-600 border border-gray-300 w-max leading-tight no-underline">
+                        {task.company}
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>

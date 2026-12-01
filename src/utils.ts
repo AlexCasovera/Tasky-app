@@ -244,6 +244,7 @@ export const mapToDb = (t) => {
     title: t.title || '',
     description: t.desc || '',
     company: t.company || '',
+    template_name: t.templateName || '',
     assignees: t.assignees || [],
     date: t.date || null,
     date_scheduled: t.date || null,
@@ -301,6 +302,7 @@ export const mapFromDb = (r) => {
     title: r.title || '',
     desc: r.description || '',
     company: r.company || '',
+    templateName: r.template_name || '',
     assignees: r.assignees || [],
     date: r.date || r.date_scheduled || '',
     endDate: r.end_date || null,
@@ -370,4 +372,22 @@ export const formatTimeLabel = (startStr, endStr) => {
     return `${h12 < 10 ? '0' + h12 : h12}:${m < 10 ? '0' + m : m} ${ampm}`;
   };
   return `${formatSingle(startStr)} - ${formatSingle(endStr)}`;
+};
+
+export const getCompanyBadgeStyle = (companyName: string) => {
+  const palettes = [
+    'bg-teal-100 text-teal-950 border-teal-300',
+    'bg-indigo-100 text-indigo-950 border-indigo-300',
+    'bg-amber-100 text-amber-950 border-amber-300',
+    'bg-rose-100 text-rose-950 border-rose-300',
+    'bg-sky-100 text-sky-950 border-sky-300',
+    'bg-purple-100 text-purple-950 border-purple-300',
+    'bg-lime-100 text-lime-950 border-lime-300'
+  ];
+  if (!companyName) return 'bg-gray-100 text-gray-800 border-gray-300';
+  let hash = 0;
+  for (let i = 0; i < companyName.length; i++) {
+    hash = companyName.charCodeAt(i) + ((hash << 5) - hash);
+  }
+  return palettes[Math.abs(hash) % palettes.length];
 };

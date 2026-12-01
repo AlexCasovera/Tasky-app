@@ -20,6 +20,7 @@ const BLOCKED_PATTERNS = [
   /\bclose(d|s|ing)?\b/i,
   /\bunavailable\b/i,
   /\bnot\s+available\b/i,
+  /\bowner(\s+stay)?\b/i,
   /\bmaintenance\b/i,
   /\bhold\b/i,
   /\bout\s+of\s+order\b/i,
@@ -239,12 +240,24 @@ export default async function handler(req, res) {
       const guestReservations = allEvents.filter(ev => !ev.isBlocked);
       const checkInDatesSet = new Set(guestReservations.map(ev => ev.checkInDate));
 
+      const rawSelectedTpl = (unit.default_template_title || 'Clean QC').trim();
       const matchedTemplate =
         (templates || []).find(t => String(t.id) === String(unit.default_template_id)) ||
-        (templates || []).find(t => (t.title || '').trim() === (unit.default_template_title || 'Clean QC -').trim()) ||
+        (templates || []).find(t => (t.name || '').trim() === rawSelectedTpl) ||
+        (templates || []).find(t => (t.title || '').trim() === rawSelectedTpl) ||
         null;
 
-      const baseTitle = (matchedTemplate?.title || unit.default_template_title || 'Clean QC -').trim();
+      const templateLabel = (
+        matchedTemplate?.name ||
+        rawSelectedTpl.replace(/\s*-\s*$/, '') ||
+        'Clean QC'
+      ).trim();
+
+      const customPrefix = (matchedTemplate?.title || '').trim();
+      const hasCustomPrefix =
+        customPrefix.length > 0 &&
+        customPrefix.replace(/\s*-\s*$/, '').toLowerCase() !== templateLabel.toLowerCase();
+
       const taskCompany = matchedTemplate?.company || unit.default_company || 'Casovera';
       const taskDesc =
         matchedTemplate?.description ||
@@ -276,8 +289,10 @@ export default async function handler(req, res) {
         const compositeUid = `${unit.id}::${resv.uid}`;
         activeFeedUids.add(compositeUid);
 
-        // Include Template Title + Unit Name + Guest/Booking Name for at-a-glance identification
-        const fullTaskTitle = `${baseTitle} ${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim();
+        // Short, scannable title: "Unit Name - Guest Name" (unless template specifies a distinct custom prefix)
+        const fullTaskTitle = hasCustomPrefix
+          ? `${customPrefix} ${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim()
+          : `${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim();
 
         const isSameDayTurn = checkInDatesSet.has(resv.checkOutDate);
         const priority = isSameDayTurn ? 'High' : 'Routine';
@@ -294,6 +309,7 @@ export default async function handler(req, res) {
             title: fullTaskTitle,
             description: `${taskDesc}\n\n📅 Guest Checkout: ${resv.summary} (${resv.checkInDate} → ${resv.checkOutDate}) • ${turnTag}`,
             company: taskCompany,
+            template_name: templateLabel,
             assignees: [turnoverManager],
             date: resv.checkOutDate,
             date_scheduled: resv.checkOutDate,
@@ -349,21 +365,26 @@ export default async function handler(req, res) {
         } else if (existing.status !== 'completed') {
           const needsAssigneeBackfill = !Array.isArray(existing.assignees) || existing.assignees.length === 0;
           const dateOrPriorityChanged = existing.date !== resv.checkOutDate || existing.priority !== priority;
-          const titleChanged = existing.title !== fullTaskTitle;
+          const titleOrTagChanged =
+            existing.title !== fullTaskTitle ||
+            (existing.template_name || '') !== templateLabel ||
+            existing.company !== taskCompany;
 
-          if (dateOrPriorityChanged || needsAssigneeBackfill || titleChanged) {
+          if (dateOrPriorityChanged || needsAssigneeBackfill || titleOrTagChanged) {
             const oldDate = existing.date;
             const nextAssignees = needsAssigneeBackfill ? [turnoverManager] : existing.assignees;
             const syncNote = dateOrPriorityChanged
               ? `🔄 iCal Sync updated checkout from ${oldDate} to ${resv.checkOutDate} (${turnTag})`
-              : titleChanged
-              ? `🏷️ iCal Sync updated title to "${fullTaskTitle}"`
+              : titleOrTagChanged
+              ? `🏷️ iCal Sync updated title/tags to "${fullTaskTitle}" (${templateLabel})`
               : `👤 Auto-assigned to Turnover Clean Manager ${turnoverManager}`;
 
             await supabase
               .from('tasks')
               .update({
                 title: fullTaskTitle,
+                company: taskCompany,
+                template_name: templateLabel,
                 date: resv.checkOutDate,
                 date_scheduled: resv.checkOutDate,
                 priority,

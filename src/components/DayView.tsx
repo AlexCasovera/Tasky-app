@@ -1,5 +1,6 @@
 // @ts-nocheck
 import React from 'react';
+import { getCompanyBadgeStyle } from '../utils';
 
 export default function DayView({
   visibleMembers,
@@ -24,7 +25,7 @@ export default function DayView({
   computeDynamicLayouts,
   isTaskPastDue,
   handleResizeStart,
-  gridStartHour // Added to ensure layout alignment matches App.tsx
+  gridStartHour
 }) {
   const dayDateStr = formatDateKey(currentDate);
 
@@ -67,9 +68,23 @@ export default function DayView({
                       onDragEnd={handleDragEnd}
                       onClick={() => handleOpenModal(task, dayDateStr)}
                       style={{ backgroundColor: member.color }}
-                      className={`text-white text-[10px] font-semibold px-2 py-1 rounded truncate shadow-sm ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''}`}
+                      className={`text-white text-[10px] font-semibold px-2 py-1 rounded shadow-sm flex flex-col gap-0.5 ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''}`}
                     >
-                      {task.title}
+                      <span className="truncate font-bold">{task.title}</span>
+                      {(task.company || task.templateName) && (
+                        <div className="flex items-center gap-1 flex-wrap">
+                          {task.company && (
+                            <span className={`text-[8px] font-bold px-1.5 py-0.2 rounded border leading-tight ${getCompanyBadgeStyle(task.company)}`}>
+                              {task.company}
+                            </span>
+                          )}
+                          {task.templateName && (
+                            <span className="text-[8px] font-bold px-1.5 py-0.2 rounded bg-white/95 text-gray-800 border border-gray-300 leading-tight">
+                              📋 {task.templateName}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -159,7 +174,7 @@ export default function DayView({
                           />
                         )}
 
-                        <div>
+                        <div className="flex flex-col gap-0.5 min-w-0">
                           <div className="flex justify-between items-start gap-1">
                             <h4 className="font-bold text-xs leading-tight drop-shadow-sm truncate">
                               {task.title}
@@ -170,8 +185,24 @@ export default function DayView({
                               isFlex && <span className="bg-black/30 text-[8px] font-bold px-1 rounded shrink-0">ALL-DAY</span>
                             )}
                           </div>
-                          <span className="text-[10px] bg-black/20 px-1 rounded font-mono inline-block mt-0.5">{task.timeLabel}</span>
-                          <p className="text-[10px] opacity-90 truncate mt-0.5">[{task.company}] {task.desc}</p>
+
+                          {(task.company || task.templateName) && (
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {task.company && (
+                                <span className={`text-[8px] font-bold px-1.5 py-0.2 rounded border leading-tight ${getCompanyBadgeStyle(task.company)}`}>
+                                  {task.company}
+                                </span>
+                              )}
+                              {task.templateName && (
+                                <span className="text-[8px] font-bold px-1.5 py-0.2 rounded bg-white/95 text-gray-800 border border-gray-300 leading-tight">
+                                  📋 {task.templateName}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          <span className="text-[10px] bg-black/20 px-1 rounded font-mono inline-block w-max mt-0.5">{task.timeLabel}</span>
+                          {task.desc && <p className="text-[10px] opacity-90 truncate mt-0.5">{task.desc}</p>}
                         </div>
                         <div className="flex items-center justify-between text-[9px] opacity-80 pt-0.5 border-t border-white/20 mt-auto">
                           <span>Priority: {task.priority}</span>

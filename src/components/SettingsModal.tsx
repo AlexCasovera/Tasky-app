@@ -96,14 +96,14 @@ export default function SettingsModal({
   const [newUnitBlueprints, setNewUnitBlueprints] = useState(['Studio']);
   const [newBlueprintTagInput, setNewBlueprintTagInput] = useState('');
   const [newUnitIcal, setNewUnitIcal] = useState('');
-  const [newUnitTemplateTitle, setNewUnitTemplateTitle] = useState('Clean QC -');
+  const [newUnitTemplateTitle, setNewUnitTemplateTitle] = useState('Clean QC');
 
   const [editingUnitId, setEditingUnitId] = useState(null);
   const [editUnitName, setEditUnitName] = useState('');
   const [editUnitBlueprints, setEditUnitBlueprints] = useState([]);
   const [editBlueprintTagInput, setEditBlueprintTagInput] = useState('');
   const [editUnitIcal, setEditUnitIcal] = useState('');
-  const [editUnitTemplateTitle, setEditUnitTemplateTitle] = useState('Clean QC -');
+  const [editUnitTemplateTitle, setEditUnitTemplateTitle] = useState('Clean QC');
 
   // New / Edit AI QC Rule Form
   const [editingRuleId, setEditingRuleId] = useState(null);
@@ -129,7 +129,7 @@ export default function SettingsModal({
       supabase.from('properties').select('*').order('name'),
       supabase.from('property_units').select('*').order('property_name').order('unit_name'),
       supabase.from('ai_qc_rules').select('*').order('blueprint').order('area_name'),
-      supabase.from('task_templates').select('*').order('title')
+      supabase.from('task_templates').select('*').order('name')
     ]);
     if (propsData) {
       setProperties(propsData);
@@ -140,7 +140,11 @@ export default function SettingsModal({
     }
     if (unitsData) setPropertyUnits(unitsData);
     if (rulesData) setQcRules(rulesData);
-    if (tplData) setSavedTemplates(tplData);
+    if (tplData) {
+      setSavedTemplates(tplData);
+      const firstLabel = (tplData[0]?.name || tplData[0]?.title || 'Clean QC').trim();
+      if (firstLabel) setNewUnitTemplateTitle(firstLabel);
+    }
   };
 
   useEffect(() => {
@@ -292,6 +296,13 @@ export default function SettingsModal({
     setEditUnitBlueprints(prev => prev.filter(t => t !== tag));
   };
 
+  const findTemplateByLabel = (label) => {
+    const clean = (label || '').trim();
+    return savedTemplates.find(
+      t => (t.name || '').trim() === clean || (t.title || '').trim() === clean
+    );
+  };
+
   const handleCreateUnit = async () => {
     const parentProp = properties.find(p => p.id === selectedPropForUnit);
     if (!parentProp) return alert('Please select a parent property.');
@@ -306,7 +317,7 @@ export default function SettingsModal({
 
     if (finalTags.length === 0) return alert('Add at least one Blueprint tag (e.g., Office, Studio, Balcony).');
 
-    const matchedTpl = savedTemplates.find(t => t.title === newUnitTemplateTitle);
+    const matchedTpl = findTemplateByLabel(newUnitTemplateTitle);
 
     const { error } = await supabase.from('property_units').insert({
       property_id: parentProp.id,
@@ -316,7 +327,7 @@ export default function SettingsModal({
       blueprints: finalTags,
       ical_url: newUnitIcal.trim(),
       default_template_id: matchedTpl ? String(matchedTpl.id) : null,
-      default_template_title: newUnitTemplateTitle.trim() || 'Clean QC -',
+      default_template_title: (matchedTpl?.name || matchedTpl?.title || newUnitTemplateTitle || 'Clean QC').trim(),
       default_company: matchedTpl?.company || 'Casovera'
     });
     if (error) return alert(`Error adding unit: ${error.message}`);
@@ -332,7 +343,10 @@ export default function SettingsModal({
     setEditUnitBlueprints(getUnitBlueprints(unit));
     setEditBlueprintTagInput('');
     setEditUnitIcal(unit.ical_url || '');
-    setEditUnitTemplateTitle(unit.default_template_title || 'Clean QC -');
+    const matched = savedTemplates.find(t => String(t.id) === String(unit.default_template_id));
+    setEditUnitTemplateTitle(
+      (matched?.name || matched?.title || unit.default_template_title || 'Clean QC').trim()
+    );
   };
 
   const handleSaveEditUnit = async (unit) => {
@@ -345,7 +359,7 @@ export default function SettingsModal({
       return alert('Unit name and at least one Blueprint tag are required.');
     }
 
-    const matchedTpl = savedTemplates.find(t => t.title === editUnitTemplateTitle);
+    const matchedTpl = findTemplateByLabel(editUnitTemplateTitle);
 
     const { error } = await supabase
       .from('property_units')
@@ -355,7 +369,7 @@ export default function SettingsModal({
         blueprints: finalTags,
         ical_url: editUnitIcal.trim(),
         default_template_id: matchedTpl ? String(matchedTpl.id) : null,
-        default_template_title: editUnitTemplateTitle.trim() || 'Clean QC -',
+        default_template_title: (matchedTpl?.name || matchedTpl?.title || editUnitTemplateTitle || 'Clean QC').trim(),
         default_company: matchedTpl?.company || unit.default_company || 'Casovera'
       })
       .eq('id', unit.id);
@@ -678,14 +692,14 @@ export default function SettingsModal({
 
   const allUnitTags = propertyUnits.flatMap(u => getUnitBlueprints(u));
   const distinctBlueprints = [...new Set(['Office', 'Studio', 'Penthouse_2B2B', 'Balcony', ...allUnitTags, ...qcRules.map(r => r.blueprint)])];
- const templateChoices = [
+  const templateChoices = [
     ...new Set(
       savedTemplates
-        .map(t => (t.title || '').trim())
+        .map(t => (t.name || t.title || '').trim())
         .filter(Boolean)
     )
   ];
-  if (templateChoices.length === 0) templateChoices.push('Clean QC -');
+  if (templateChoices.length === 0) templateChoices.push('Clean QC');
 
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-end p-4 z-50" onMouseDown={() => setIsSettingsOpen(false)}>
@@ -1822,7 +1836,7 @@ export default function SettingsModal({
                                     ))}
                                     {u.ical_url && (
                                       <span className="bg-purple-100 text-purple-900 px-1.5 py-0.5 rounded text-[10px] font-bold">
-                                        📅 iCal ({u.default_template_title || 'Clean QC -'})
+                                        📅 iCal ({u.default_template_title || 'Clean QC'})
                                       </span>
                                     )}
                                   </div>
