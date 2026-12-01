@@ -678,7 +678,14 @@ export default function SettingsModal({
 
   const allUnitTags = propertyUnits.flatMap(u => getUnitBlueprints(u));
   const distinctBlueprints = [...new Set(['Office', 'Studio', 'Penthouse_2B2B', 'Balcony', ...allUnitTags, ...qcRules.map(r => r.blueprint)])];
-  const templateChoices = [...new Set(['Clean QC -', 'Turnover Clean -', ...savedTemplates.map(t => t.title)])];
+ const templateChoices = [
+    ...new Set(
+      savedTemplates
+        .map(t => (t.title || '').trim())
+        .filter(Boolean)
+    )
+  ];
+  if (templateChoices.length === 0) templateChoices.push('Clean QC -');
 
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-end p-4 z-50" onMouseDown={() => setIsSettingsOpen(false)}>

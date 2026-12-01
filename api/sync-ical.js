@@ -14,16 +14,22 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 }
 
-const BLOCKED_KEYWORDS = [
-  'blocked',
-  'block off',
-  'unavailable',
-  'not available',
-  'owner stay',
-  'maintenance',
-  'hold',
-  'out of order'
+// Regex patterns to catch any variation of blocked, closed, owner, or maintenance dates
+const BLOCKED_PATTERNS = [
+  /\bblock(ed|s|ing)?\b/i,
+  /\bclose(d|s|ing)?\b/i,
+  /\bunavailable\b/i,
+  /\bnot\s+available\b/i,
+  /\bmaintenance\b/i,
+  /\bhold\b/i,
+  /\bout\s+of\s+order\b/i,
+  /\bblackout\b/i
 ];
+
+function isBlockedSummary(summary) {
+  if (!summary) return false;
+  return BLOCKED_PATTERNS.some(rx => rx.test(summary));
+}
 
 function unfoldIcsLines(rawText) {
   return rawText.replace(/\r\n/g, '\n').replace(/\n[ \t]/g, '');
@@ -85,12 +91,12 @@ function parseIcsEvents(icsText) {
     if (!uid || !checkInDate || !checkOutDate) continue;
     if (status === 'CANCELLED') continue;
 
-    const lowerSummary = summary.toLowerCase();
-    const isBlocked = BLOCKED_KEYWORDS.some(kw => lowerSummary.includes(kw));
+    const cleanSummary = (summary || 'Guest Reservation').replace(/\s+/g, ' ').trim();
+    const isBlocked = isBlockedSummary(cleanSummary);
 
     events.push({
       uid,
-      summary: summary || 'Guest Reservation',
+      summary: cleanSummary,
       checkInDate,
       checkOutDate,
       isBlocked
@@ -239,7 +245,6 @@ export default async function handler(req, res) {
         null;
 
       const baseTitle = (matchedTemplate?.title || unit.default_template_title || 'Clean QC -').trim();
-      const fullTaskTitle = `${baseTitle} ${unit.unit_name}`.replace(/\s+/g, ' ').trim();
       const taskCompany = matchedTemplate?.company || unit.default_company || 'Casovera';
       const taskDesc =
         matchedTemplate?.description ||
@@ -270,6 +275,9 @@ export default async function handler(req, res) {
 
         const compositeUid = `${unit.id}::${resv.uid}`;
         activeFeedUids.add(compositeUid);
+
+        // Include Template Title + Unit Name + Guest/Booking Name for at-a-glance identification
+        const fullTaskTitle = `${baseTitle} ${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim();
 
         const isSameDayTurn = checkInDatesSet.has(resv.checkOutDate);
         const priority = isSameDayTurn ? 'High' : 'Routine';
@@ -335,23 +343,27 @@ export default async function handler(req, res) {
           } else {
             createdCount++;
             const list = managerNewBookings.get(turnoverManager) || [];
-            list.push(`${unit.unit_name} (${resv.checkOutDate}${isSameDayTurn ? ' 🔥' : ''})`);
+            list.push(`${unit.unit_name} — ${resv.summary} (${resv.checkOutDate}${isSameDayTurn ? ' 🔥' : ''})`);
             managerNewBookings.set(turnoverManager, list);
           }
         } else if (existing.status !== 'completed') {
           const needsAssigneeBackfill = !Array.isArray(existing.assignees) || existing.assignees.length === 0;
           const dateOrPriorityChanged = existing.date !== resv.checkOutDate || existing.priority !== priority;
+          const titleChanged = existing.title !== fullTaskTitle;
 
-          if (dateOrPriorityChanged || needsAssigneeBackfill) {
+          if (dateOrPriorityChanged || needsAssigneeBackfill || titleChanged) {
             const oldDate = existing.date;
             const nextAssignees = needsAssigneeBackfill ? [turnoverManager] : existing.assignees;
             const syncNote = dateOrPriorityChanged
               ? `🔄 iCal Sync updated checkout from ${oldDate} to ${resv.checkOutDate} (${turnTag})`
+              : titleChanged
+              ? `🏷️ iCal Sync updated title to "${fullTaskTitle}"`
               : `👤 Auto-assigned to Turnover Clean Manager ${turnoverManager}`;
 
             await supabase
               .from('tasks')
               .update({
+                title: fullTaskTitle,
                 date: resv.checkOutDate,
                 date_scheduled: resv.checkOutDate,
                 priority,
@@ -368,9 +380,9 @@ export default async function handler(req, res) {
                 supabase,
                 turnoverManager,
                 'schedule',
-                `🔄 Turnover Changed: "${existing.title}" moved ${oldDate} → ${resv.checkOutDate}`,
+                `🔄 Turnover Changed: "${fullTaskTitle}" moved ${oldDate} → ${resv.checkOutDate}`,
                 '🔄 Turnover Schedule Changed',
-                `${unit.unit_name} checkout shifted to ${resv.checkOutDate} (${isSameDayTurn ? 'Same-Day Turn' : 'Standard'}).`,
+                `${unit.unit_name} (${resv.summary}) shifted to ${resv.checkOutDate} (${isSameDayTurn ? 'Same-Day Turn' : 'Standard'}).`,
                 existing.id,
                 resv.checkOutDate
               );
@@ -381,9 +393,9 @@ export default async function handler(req, res) {
                     supabase,
                     cleaner,
                     'schedule',
-                    `🔄 Turnover Rescheduled: "${existing.title}" moved from ${oldDate} to ${resv.checkOutDate}`,
+                    `🔄 Turnover Rescheduled: "${fullTaskTitle}" moved from ${oldDate} to ${resv.checkOutDate}`,
                     '🔄 Assigned Clean Rescheduled',
-                    `${existing.title} moved to ${resv.checkOutDate}.`,
+                    `${fullTaskTitle} moved to ${resv.checkOutDate}.`,
                     existing.id,
                     resv.checkOutDate
                   );
@@ -394,6 +406,7 @@ export default async function handler(req, res) {
         }
       }
 
+      // Auto-cancel uncompleted future tasks whose reservation disappeared or is now filtered as blocked
       for (const existing of existingTasks || []) {
         if (
           existing.status !== 'completed' &&
