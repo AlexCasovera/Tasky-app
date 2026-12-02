@@ -440,6 +440,10 @@ export default function App() {
     if (task.endDate && dateStr > task.endDate) return false;
 
     if (task.recurrenceType === 'fixed') {
+      const rescheduledMap = task.rescheduledDates || {};
+      const isRescheduledTarget = Object.values(rescheduledMap).includes(dateStr);
+      if (isRescheduledTarget) return true;
+
       const startDate = task.date;
       if (startDate && dateStr < startDate) return false;
       if (!task.activeDays || !task.activeDays.includes(dayOfWeekStr)) return false;
@@ -473,11 +477,22 @@ export default function App() {
   const getMissedDate = (task) => {
     if (task.recurrenceType === 'once' || task.recurrenceType === 'completion') return task.date;
     if (task.recurrenceType === 'fixed') {
+       const todayStr = formatDateKey(new Date());
+       const rescheduledMap = task.rescheduledDates || {};
+       const rescheduledTargets = Object.values(rescheduledMap)
+         .filter(d => d && d < todayStr && !(task.completedDates || []).includes(d) && !(task.exceptionDates || []).includes(d))
+         .sort();
+
+       if (rescheduledTargets.length > 0) {
+         return rescheduledTargets[0];
+       }
+
        const maxLookback = Math.max(7, task.cadenceDays || 7);
        for (let i = 1; i <= maxLookback; i++) {
           const d = new Date();
           d.setDate(d.getDate() - i);
           const checkDateStr = formatDateKey(d);
+          if (rescheduledMap[checkDateStr]) continue;
           const dayOfWeekStr = daysOfWeek[d.getDay()];
           if (isTaskScheduledOnDay(task, dayOfWeekStr, checkDateStr)) {
              return checkDateStr;
@@ -519,7 +534,8 @@ export default function App() {
     if (!task) return false;
     if (task.status === 'completed') return false;
     if (task.completedDates && task.completedDates.includes(dateStr)) return false;
-    if (task.exceptionDates && task.exceptionDates.includes(dateStr)) return false; 
+    if (task.exceptionDates && task.exceptionDates.includes(dateStr)) return false;
+    if (task.rescheduledDates && task.rescheduledDates[dateStr]) return false;
     
     return isTaskScheduledOnDay(task, dayOfWeekStr, dateStr);
   };
@@ -963,12 +979,25 @@ export default function App() {
 
       const effectiveSourceDate = sourceDateFromPrompt || targetTask.date;
 
+      // Single-occurrence move on a recurring series: store in rescheduledDates on the SAME task so the full timeline stays intact
       if (targetTask.recurrenceType !== 'once' && !updateSeries) {
-        const standaloneTask = {
+        const currentRescheduled = { ...(targetTask.rescheduledDates || {}) };
+        const existingEntry = Object.entries(currentRescheduled).find(([, movedTo]) => movedTo === effectiveSourceDate);
+        const canonicalOrigDate = existingEntry ? existingEntry[0] : effectiveSourceDate;
+
+        if (canonicalOrigDate) {
+          if (targetDate === canonicalOrigDate) {
+            delete currentRescheduled[canonicalOrigDate];
+          } else {
+            currentRescheduled[canonicalOrigDate] = targetDate;
+          }
+        }
+
+        const cleanedExceptions = (targetTask.exceptionDates || []).filter(d => d !== canonicalOrigDate);
+        const singleMoveNote = `📅 Single occurrence (${canonicalOrigDate || effectiveSourceDate}) moved to ${targetDate} by ${currentUserName} [${getCurrentTimestamp()}]`;
+
+        const updatedMaster = {
           ...targetTask,
-          id: generateTaskId(),
-          date: targetDate,
-          endDate: null,
           assignees: targetMemberName ? [targetMemberName] : (targetTask.assignees || []),
           startHour: startDec,
           duration: dur,
@@ -976,34 +1005,24 @@ export default function App() {
           endTime: eStr,
           timeLabel: label,
           type: isFlex ? 'flexible' : 'timed',
-          recurrenceType: 'once',
-          exceptionDates: [],
-          isOverdue: Boolean(targetDate && targetDate.trim() !== '' && targetDate < todayStr), 
-          overdueNotified: Boolean(targetDate && targetDate.trim() !== '' && targetDate < todayStr),
-          comments: [...(targetTask.comments || []), moveNote] 
+          exceptionDates: cleanedExceptions,
+          rescheduledDates: currentRescheduled,
+          comments: [...(targetTask.comments || []), singleMoveNote]
         };
 
-        return prevTasks.map(t => {
-          if (t.id === taskId) {
-            const currentExceptions = t.exceptionDates || [];
-            const updatedExceptions = effectiveSourceDate && !currentExceptions.includes(effectiveSourceDate) ? [...currentExceptions, effectiveSourceDate] : currentExceptions;
-            const updatedMaster = { ...t, exceptionDates: updatedExceptions };
-            dbPayloads.push({ action: 'update', payload: updatedMaster });
-            dbPayloads.push({ action: 'insert', payload: standaloneTask });
-            return updatedMaster;
-          }
-          return t;
-        }).concat(standaloneTask);
+        dbPayloads.push({ action: 'update', payload: updatedMaster });
+        return prevTasks.map(t => (t.id === taskId ? updatedMaster : t));
       }
 
+      // Entire-series schedule change: update the recurring task in-place to preserve its unified timeline
       if (targetTask.recurrenceType !== 'once' && updateSeries) {
         const parts = targetDate.split('-');
         const targetD = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
         const targetDayName = !isNaN(targetD.getTime()) ? daysOfWeek[targetD.getDay()] : (targetTask.activeDays?.[0] || 'Mon');
+        const seriesMoveNote = `🔄 Recurring series schedule updated to ${targetDate} (${targetDayName}) by ${currentUserName} [${getCurrentTimestamp()}]`;
 
-        const newMasterTask = {
+        const updatedSeriesTask = {
           ...targetTask,
-          id: generateTaskId(),
           date: targetDate,
           activeDays: [targetDayName],
           assignees: targetMemberName ? [targetMemberName] : (targetTask.assignees || []),
@@ -1014,20 +1033,13 @@ export default function App() {
           timeLabel: label,
           type: isFlex ? 'flexible' : 'timed',
           exceptionDates: [],
-          completedDates: [],
+          rescheduledDates: {},
           endDate: null,
-          comments: [...(targetTask.comments || []), moveNote]
+          comments: [...(targetTask.comments || []), seriesMoveNote]
         };
 
-        return prevTasks.map(t => {
-          if (t.id === taskId) {
-            const cappedMaster = { ...t, endDate: effectiveSourceDate ? addDaysToDateStr(effectiveSourceDate, -1) : addDaysToDateStr(targetDate, -1) };
-            dbPayloads.push({ action: 'update', payload: cappedMaster });
-            dbPayloads.push({ action: 'insert', payload: newMasterTask });
-            return cappedMaster;
-          }
-          return t;
-        }).concat(newMasterTask);
+        dbPayloads.push({ action: 'update', payload: updatedSeriesTask });
+        return prevTasks.map(t => (t.id === taskId ? updatedSeriesTask : t));
       }
 
       return prevTasks.map(t => {
@@ -1064,8 +1076,20 @@ export default function App() {
         require_ai_qc: Boolean(job.payload.requireAiQc),
         ai_qc_status: job.payload.aiQcStatus || 'none'
       };
-      if (job.action === 'update') await supabase.from('tasks').update(dbData).eq('id', job.payload.id);
-      if (job.action === 'insert') await supabase.from('tasks').insert(dbData);
+      if (job.action === 'update') {
+        const { error } = await supabase.from('tasks').update(dbData).eq('id', job.payload.id);
+        if (error) {
+          console.error('Supabase Move Update Error:', error);
+          alert(`Could not save reschedule to database: ${error.message}`);
+        }
+      }
+      if (job.action === 'insert') {
+        const { error } = await supabase.from('tasks').insert(dbData);
+        if (error) {
+          console.error('Supabase Move Insert Error:', error);
+          alert(`Could not save task to database: ${error.message}`);
+        }
+      }
     }
 
     setReschedulePrompt(null);
@@ -1379,6 +1403,7 @@ export default function App() {
       cadenceDays: Number(cadenceDays),
       completedDates: [],
       exceptionDates: [],
+      rescheduledDates: {},
       inProgressDates: [],
       pausedDates: [],
       createdBy: currentUserName,
@@ -1512,6 +1537,7 @@ export default function App() {
       recurrenceType,
       activeDays: recurrenceType === 'fixed' ? activeDays : [],
       cadenceDays: Number(cadenceDays),
+      rescheduledDates: selectedTask.rescheduledDates || {},
       requireChecklist,
       checklist: validChecklist,
       propertyName: requireAiQc ? propertyName : '',
@@ -1813,6 +1839,7 @@ export default function App() {
         cadenceDays: 14,
         completedDates: [],
         exceptionDates: [],
+        rescheduledDates: {},
         inProgressDates: [],
         pausedDates: [],
         createdBy: currentUserName,
@@ -1862,6 +1889,7 @@ export default function App() {
         endDate: null,
         completedDates: [],
         exceptionDates: [],
+        rescheduledDates: {},
         inProgressDates: [],
         pausedDates: [],
         status: 'pending',
@@ -1902,6 +1930,7 @@ export default function App() {
         cadenceDays: 14,
         completedDates: [],
         exceptionDates: [],
+        rescheduledDates: {},
         inProgressDates: [],
         pausedDates: [],
         createdBy: currentUserName,
@@ -2002,7 +2031,6 @@ export default function App() {
 
     const instanceDate = selectedInstanceDate || target.date;
 
-    // 1. One-time task: reset directly to pending
     if (target.recurrenceType === 'once') {
       const reopenNote = `⏪ Task reopened by ${currentUserName} [${getCurrentTimestamp()}]`;
       const updatedOnce = {
@@ -2017,8 +2045,6 @@ export default function App() {
       return;
     }
 
-    // 2. Ended recurring series & user wants ONLY this single occurrence reopened:
-    // If the date falls after endDate, spin off a standalone one-time task so it appears active without restarting future dates.
     if (mode === 'single' && target.endDate && instanceDate > target.endDate) {
       const reopenNote = `⏪ Single occurrence (${instanceDate}) reopened from ended series by ${currentUserName} [${getCurrentTimestamp()}]`;
       const standaloneReopened = {
@@ -2031,6 +2057,7 @@ export default function App() {
         status: 'pending',
         completedDates: [],
         exceptionDates: [],
+        rescheduledDates: {},
         inProgressDates: [],
         pausedDates: [],
         parentTaskId: target.id,
@@ -2052,7 +2079,6 @@ export default function App() {
       return;
     }
 
-    // 3. Standard recurring reopen OR "Reopen & Restart Series"
     const shouldRestartSeries = mode === 'restart_series';
     const reopenNote = shouldRestartSeries
       ? `🔄 Occurrence (${instanceDate}) reopened & recurring series restarted by ${currentUserName} [${getCurrentTimestamp()}]`
@@ -2166,10 +2192,10 @@ export default function App() {
     return (
       <div className="flex items-center gap-1 flex-wrap">
         {(task.taskType === 'turnover' || task.icalUnitId) && (
-  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-100 text-teal-900 border border-teal-300 uppercase">
-    🛏️ Turnover
-  </span>
-)}
+          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-100 text-teal-900 border border-teal-300 uppercase">
+            🛏️ Turnover
+          </span>
+        )}
         {isPaused && (
           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-700 text-white shadow-2xs uppercase">
             ⏸️ Paused
@@ -2330,7 +2356,10 @@ export default function App() {
         {userRole === 'admin' && currentView !== 'inventory' && currentView !== 'create' && (() => {
           const todayStr = formatDateKey(new Date());
           const todayDayName = daysOfWeek[new Date().getDay()];
-          const todaysTasks = visibleTasks.filter(t => isTaskScheduledOnDay(t, todayDayName, todayStr));
+          const todaysTasks = visibleTasks.filter(t =>
+            !(t.rescheduledDates && t.rescheduledDates[todayStr]) &&
+            isTaskScheduledOnDay(t, todayDayName, todayStr)
+          );
           const completedCount = todaysTasks.filter(t => isTaskCompletedOnDay(t, todayStr)).length;
           const pausedCount = todaysTasks.filter(t =>
             !isTaskCompletedOnDay(t, todayStr) &&

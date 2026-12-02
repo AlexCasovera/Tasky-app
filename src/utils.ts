@@ -276,6 +276,7 @@ export const mapToDb = (t) => {
     chained_steps: t.chainedSteps || [],
     completed_dates: t.completedDates || [],
     exception_dates: t.exceptionDates || [],
+    rescheduled_dates: t.rescheduledDates || {},
     in_progress_dates: t.inProgressDates || [],
     paused_dates: t.pausedDates || [],
     created_by: t.createdBy || '',
@@ -295,6 +296,19 @@ export const mapFromDb = (r) => {
   let mappedPriority = r.priority || 'Standard';
   if (mappedPriority === 'Medium' || mappedPriority === 'Low' || mappedPriority === 'Routine') {
     mappedPriority = 'Standard';
+  }
+
+  let parsedRescheduled = {};
+  if (r.rescheduled_dates) {
+    if (typeof r.rescheduled_dates === 'string') {
+      try {
+        parsedRescheduled = JSON.parse(r.rescheduled_dates);
+      } catch {
+        parsedRescheduled = {};
+      }
+    } else if (typeof r.rescheduled_dates === 'object') {
+      parsedRescheduled = r.rescheduled_dates;
+    }
   }
 
   return {
@@ -333,6 +347,7 @@ export const mapFromDb = (r) => {
     chainedSteps: r.chained_steps || [],
     completedDates: r.completed_dates || [],
     exceptionDates: r.exception_dates || [],
+    rescheduledDates: parsedRescheduled,
     inProgressDates: r.in_progress_dates || [],
     pausedDates: r.paused_dates || [],
     createdBy: r.created_by || '',
