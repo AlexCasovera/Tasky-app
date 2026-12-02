@@ -979,7 +979,6 @@ export default function App() {
 
       const effectiveSourceDate = sourceDateFromPrompt || targetTask.date;
 
-      // Single-occurrence move on a recurring series: store in rescheduledDates on the SAME task so the full timeline stays intact
       if (targetTask.recurrenceType !== 'once' && !updateSeries) {
         const currentRescheduled = { ...(targetTask.rescheduledDates || {}) };
         const existingEntry = Object.entries(currentRescheduled).find(([, movedTo]) => movedTo === effectiveSourceDate);
@@ -1014,7 +1013,6 @@ export default function App() {
         return prevTasks.map(t => (t.id === taskId ? updatedMaster : t));
       }
 
-      // Entire-series schedule change: update the recurring task in-place to preserve its unified timeline
       if (targetTask.recurrenceType !== 'once' && updateSeries) {
         const parts = targetDate.split('-');
         const targetD = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
@@ -1747,7 +1745,8 @@ export default function App() {
       title: '', 
       desc: '',
       assignee: selectedTask.assignees[0] || (teamMembers[0]?.name || currentUserName),
-      targetDate: formatDateKey(new Date()) 
+      targetDate: formatDateKey(new Date()),
+      attachments: []
     });
   };
 
@@ -1815,6 +1814,11 @@ export default function App() {
 
     if (withFollowUp && completionPrompt) {
       const targetDate = completionPrompt.targetDate || formatDateKey(new Date());
+      const subTaskAttachments = Array.isArray(completionPrompt.attachments) ? completionPrompt.attachments : [];
+      const attachmentNotes = subTaskAttachments.map(
+        att => `📎 File Attached by ${currentUserName} [${getCurrentTimestamp()}] (${att.name}):\n${att.url}`
+      );
+
       const newAdHocTask = {
         id: generateTaskId(),
         title: completionPrompt.title,
@@ -1859,7 +1863,10 @@ export default function App() {
         unitName: '',
         requireAiQc: false,
         aiQcStatus: 'none',
-        comments: [`📌 Sub-task deployed by ${currentUserName} upon completion of "${selectedTask.title}" [${getCurrentTimestamp()}]`]
+        comments: [
+          `📌 Sub-task deployed by ${currentUserName} upon completion of "${selectedTask.title}" [${getCurrentTimestamp()}]`,
+          ...attachmentNotes
+        ]
       };
 
       if (selectedTask?.notifyOnTaskCreated !== false) {
