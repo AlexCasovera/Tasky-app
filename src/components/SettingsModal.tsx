@@ -67,6 +67,14 @@ export default function SettingsModal({
   const [dispatchStatusMessage, setDispatchStatusMessage] = useState('');
   const [isSavingSlackId, setIsSavingSlackId] = useState(false);
 
+  // Admin EOD Group Report State
+  const [eodEnabled, setEodEnabled] = useState(false);
+  const [eodChannelId, setEodChannelId] = useState('');
+  const [eodIncludedMembers, setEodIncludedMembers] = useState([]);
+  const [isSavingEod, setIsSavingEod] = useState(false);
+  const [isSendingEodTest, setIsSendingEodTest] = useState(false);
+  const [eodStatusMessage, setEodStatusMessage] = useState('');
+
   const [memberInventoryAccess, setMemberInventoryAccess] = useState(false);
   const [memberSupplyAccess, setMemberSupplyAccess] = useState(false);
   const [memberSupplyCompanies, setMemberSupplyCompanies] = useState([]);
@@ -118,6 +126,120 @@ export default function SettingsModal({
   const refFileInputRef = useRef(null);
 
   const targetMemberObj = teamMembers.find(m => m.name === selectedDispatchMember) || teamMembers[0];
+
+  useEffect(() => {
+    if (userRole !== 'admin') return;
+    const loadEodSettings = async () => {
+      const { data, error } = await supabase
+        .from('eod_report_settings')
+        .select('*')
+        .eq('id', 'default')
+        .single();
+      if (!error && data) {
+        setEodEnabled(Boolean(data.enabled));
+        setEodChannelId(data.slack_channel_id || '');
+        const savedList = Array.isArray(data.included_members) ? data.included_members : [];
+        setEodIncludedMembers(savedList.length > 0 ? savedList : teamMembers.map(m => m.name));
+      } else {
+        setEodIncludedMembers(teamMembers.map(m => m.name));
+      }
+    };
+    loadEodSettings();
+  }, [userRole, teamMembers.length]);
+
+  const handleSaveEodSettings = async (overrideUpdates = {}) => {
+    setIsSavingEod(true);
+    setEodStatusMessage('');
+
+    const nextEnabled = overrideUpdates.enabled !== undefined ? overrideUpdates.enabled : eodEnabled;
+    const nextChannel = (overrideUpdates.slack_channel_id !== undefined ? overrideUpdates.slack_channel_id : eodChannelId).trim();
+    const nextMembers = overrideUpdates.included_members !== undefined ? overrideUpdates.included_members : eodIncludedMembers;
+
+    const { error } = await supabase
+      .from('eod_report_settings')
+      .upsert({
+        id: 'default',
+        enabled: nextEnabled,
+        slack_channel_id: nextChannel,
+        included_members: nextMembers,
+        updated_at: new Date().toISOString()
+      });
+
+    if (error) {
+      alert(`Error saving EOD settings: ${error.message}`);
+    } else {
+      setEodStatusMessage('✓ EOD Report settings saved');
+    }
+    setIsSavingEod(false);
+  };
+
+  const handleToggleEodMember = async (name) => {
+    const updated = eodIncludedMembers.includes(name)
+      ? eodIncludedMembers.filter(m => m !== name)
+      : [...eodIncludedMembers, name];
+    setEodIncludedMembers(updated);
+    await handleSaveEodSettings({ included_members: updated });
+  };
+
+  const handleSendTestEodReport = async () => {
+    if (!eodChannelId.trim()) {
+      return alert('Please enter and save a Slack Channel / Group Chat ID first.');
+    }
+    if (eodIncludedMembers.length === 0) {
+      return alert('Please select at least one employee to include in the EOD report.');
+    }
+
+    setIsSendingEodTest(true);
+    setEodStatusMessage('');
+
+    const payload = {
+      isTest: true,
+      channelId: eodChannelId.trim(),
+      includedMembers: eodIncludedMembers,
+      date: formatDateKey ? formatDateKey(currentDate || new Date()) : new Date().toISOString().split('T')[0]
+    };
+
+    try {
+      let response;
+      try {
+        response = await fetch('https://tasky-app-gilt.vercel.app/api/eod-report', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      } catch {
+        response = await fetch('/api/eod-report', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      }
+
+      if (!response.ok && response.status === 404) {
+        response = await fetch('/api/eod-report', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      }
+
+      const data = await response.json();
+      if (!response.ok) {
+        alert(`Error sending EOD report: ${data.error || 'Unknown error'}`);
+      } else {
+        alert(
+          `✓ EOD Report sent to Slack group chat!\n\n` +
+          `• Date: ${data.date}\n` +
+          `• Employees Included: ${data.employeesIncluded}\n` +
+          `• Completed Tasks Listed: ${data.totalCompletedEntries}`
+        );
+      }
+    } catch (err) {
+      alert(`Error sending EOD report: ${err.message}`);
+    } finally {
+      setIsSendingEodTest(false);
+    }
+  };
 
   const getUnitBlueprints = (unit) => {
     if (Array.isArray(unit.blueprints) && unit.blueprints.length > 0) return unit.blueprints;
@@ -838,6 +960,104 @@ export default function SettingsModal({
             <span>⚡</span> {isSendingTest ? 'Sending Dispatch...' : 'Send Test to My Slack'}
           </button>
         </div>
+
+        {/* ADMIN ONLY: SLACK END OF DAY (EOD) GROUP REPORT */}
+        {userRole === 'admin' && (
+          <div className="bg-white p-4 rounded-lg border border-indigo-300 flex flex-col gap-3 shadow-2xs">
+            <div className="flex justify-between items-center">
+              <div className="flex items-center gap-1.5">
+                <span className="text-base">📊</span>
+                <h4 className="font-bold text-xs uppercase tracking-wider text-indigo-950">Slack End-of-Day Report</h4>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={eodEnabled}
+                  onChange={async (e) => {
+                    const val = e.target.checked;
+                    setEodEnabled(val);
+                    await handleSaveEodSettings({ enabled: val });
+                  }}
+                  className="sr-only peer"
+                />
+                <div className="w-9 h-5 bg-gray-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+              </label>
+            </div>
+
+            <p className="text-[10px] text-gray-500">
+              Posts one consolidated summary of each selected employee's completed tasks into your dedicated Slack group chat every day at 6:00 PM (AZ Time).
+            </p>
+
+            <div className="bg-gray-50 p-2.5 rounded border border-gray-200 flex flex-col gap-1.5 text-xs">
+              <div className="flex justify-between items-center">
+                <span className="font-bold text-[11px] text-gray-700">
+                  Slack Group Chat / Channel ID:
+                </span>
+                {eodChannelId.trim() ? (
+                  <span className="text-[10px] font-bold text-indigo-700 bg-indigo-100 px-1.5 py-0.5 rounded">
+                    ✓ Set
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-bold text-amber-700 bg-amber-100 px-1.5 py-0.5 rounded">
+                    Missing ID
+                  </span>
+                )}
+              </div>
+
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={eodChannelId}
+                  onChange={(e) => setEodChannelId(e.target.value)}
+                  placeholder="e.g. C08XXXXXXXX"
+                  className="flex-1 p-1.5 text-xs font-mono border rounded bg-white"
+                />
+                <button
+                  type="button"
+                  disabled={isSavingEod}
+                  onClick={() => handleSaveEodSettings()}
+                  className="bg-gray-800 text-white px-2.5 py-1 text-xs font-bold rounded hover:bg-black transition"
+                >
+                  {isSavingEod ? 'Saving...' : 'Save'}
+                </button>
+              </div>
+              <span className="text-[9px] text-gray-400">
+                In Slack: Open the group chat → Click channel name at top → Copy Channel ID at the bottom (and invite your Tasky bot).
+              </span>
+              {eodStatusMessage && (
+                <span className="text-[10px] text-indigo-700 font-semibold">{eodStatusMessage}</span>
+              )}
+            </div>
+
+            <div className="bg-indigo-50/50 p-2.5 rounded border border-indigo-200 flex flex-col gap-1.5">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-950">
+                Employees Included in EOD Report ({eodIncludedMembers.length}/{teamMembers.length}):
+              </span>
+              <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                {teamMembers.map(m => (
+                  <label key={m.id} className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={eodIncludedMembers.includes(m.name)}
+                      onChange={() => handleToggleEodMember(m.name)}
+                      className="accent-indigo-600 w-3.5 h-3.5"
+                    />
+                    <span className="truncate font-semibold">{m.name}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={isSendingEodTest}
+              onClick={handleSendTestEodReport}
+              className="w-full bg-indigo-50 text-indigo-950 border border-indigo-300 py-2 rounded text-xs font-bold hover:bg-indigo-100 transition shadow-2xs flex items-center justify-center gap-1.5"
+            >
+              <span>⚡</span> {isSendingEodTest ? 'Sending EOD Report...' : 'Send Test EOD Report Now'}
+            </button>
+          </div>
+        )}
 
         {/* ADMIN ONLY CONTROLS */}
         {userRole === 'admin' && (
