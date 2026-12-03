@@ -7,10 +7,17 @@ import {
   daysOfWeek,
   minuteSubSlots,
   compressImage,
-  enableNativePush,
   syncPushSubscriptionSilently,
   sendNativePush,
   formatDateKey,
+  addDaysToDateStr,
+  getWeekStart,
+  isTaskScheduledOnDay,
+  getMissedDate,
+  isTaskPastDue,
+  isTaskDueToday,
+  isTaskActiveOnDay,
+  isTaskCompletedOnDay,
   mapToDb,
   mapFromDb,
   timeToDecimal,
@@ -435,124 +442,6 @@ export default function App() {
 
   const draggedTaskObj = draggedTaskId ? tasks.find(t => t.id === draggedTaskId) : null;
 
-  const isTaskScheduledOnDay = (task, dayOfWeekStr, dateStr) => {
-    if (!task) return false;
-    if (task.endDate && dateStr > task.endDate) return false;
-
-    if (task.recurrenceType === 'fixed') {
-      const rescheduledMap = task.rescheduledDates || {};
-      const isRescheduledTarget = Object.values(rescheduledMap).includes(dateStr);
-      if (isRescheduledTarget) return true;
-
-      const startDate = task.date;
-      if (startDate && dateStr < startDate) return false;
-      if (!task.activeDays || !task.activeDays.includes(dayOfWeekStr)) return false;
-
-      const intervalWeeks = Math.max(1, Math.round((task.cadenceDays || 7) / 7));
-      if (intervalWeeks > 1 && startDate) {
-        const parseDate = (ds) => {
-          const [y, m, d] = ds.split('-').map(Number);
-          return new Date(y, m - 1, d);
-        };
-        const sDate = parseDate(startDate);
-        const cDate = parseDate(dateStr);
-
-        const sSunday = new Date(sDate);
-        sSunday.setDate(sDate.getDate() - sDate.getDay());
-
-        const cSunday = new Date(cDate);
-        cSunday.setDate(cDate.getDate() - cDate.getDay());
-
-        const msPerWeek = 7 * 24 * 60 * 60 * 1000;
-        const weeksDiff = Math.round((cSunday.getTime() - sSunday.getTime()) / msPerWeek);
-
-        if (weeksDiff % intervalWeeks !== 0) return false;
-      }
-
-      return true;
-    }
-    return task.date === dateStr;
-  };
-
-  const getMissedDate = (task) => {
-    if (task.recurrenceType === 'once' || task.recurrenceType === 'completion') return task.date;
-    if (task.recurrenceType === 'fixed') {
-       const todayStr = formatDateKey(new Date());
-       const rescheduledMap = task.rescheduledDates || {};
-       const rescheduledTargets = Object.values(rescheduledMap)
-         .filter(d => d && d < todayStr && !(task.completedDates || []).includes(d) && !(task.exceptionDates || []).includes(d))
-         .sort();
-
-       if (rescheduledTargets.length > 0) {
-         return rescheduledTargets[0];
-       }
-
-       const maxLookback = Math.max(7, task.cadenceDays || 7);
-       for (let i = 1; i <= maxLookback; i++) {
-          const d = new Date();
-          d.setDate(d.getDate() - i);
-          const checkDateStr = formatDateKey(d);
-          if (rescheduledMap[checkDateStr]) continue;
-          const dayOfWeekStr = daysOfWeek[d.getDay()];
-          if (isTaskScheduledOnDay(task, dayOfWeekStr, checkDateStr)) {
-             return checkDateStr;
-          }
-       }
-    }
-    return task.date;
-  };
-
-  const isTaskPastDue = (task) => {
-    if (!task.date || task.date.trim() === '') return false;
-    if (task.status === 'completed') return false;
-    const todayStr = formatDateKey(new Date());
-
-    if (task.recurrenceType === 'once' || task.recurrenceType === 'completion') {
-      return task.date < todayStr;
-    }
-
-    if (task.recurrenceType === 'fixed') {
-       const missedDate = getMissedDate(task);
-       if (missedDate && missedDate < todayStr) {
-         if (task.completedDates && task.completedDates.includes(missedDate)) return false;
-         if (task.exceptionDates && task.exceptionDates.includes(missedDate)) return false;
-         return true;
-       }
-       return false;
-    }
-    return false;
-  };
-
-  const isTaskDueToday = (task, instanceDateStr = null) => {
-    if (!task || task.status === 'completed') return false;
-    const todayStr = formatDateKey(new Date());
-    const dateToCheck = instanceDateStr || task.date;
-    return dateToCheck === todayStr;
-  };
-
-  const isTaskActiveOnDay = (task, dayOfWeekStr, dateStr) => {
-    if (!task) return false;
-    if (task.status === 'completed') return false;
-    if (task.completedDates && task.completedDates.includes(dateStr)) return false;
-    if (task.exceptionDates && task.exceptionDates.includes(dateStr)) return false;
-    if (task.rescheduledDates && task.rescheduledDates[dateStr]) return false;
-    
-    return isTaskScheduledOnDay(task, dayOfWeekStr, dateStr);
-  };
-
-  const isTaskCompletedOnDay = (task, dateStr) => {
-    if (!task) return false;
-    
-    if (task.completedDates && task.completedDates.length > 0) {
-      if (task.recurrenceType === 'once') {
-         return task.completedDates[0] === dateStr; 
-      }
-      return task.completedDates.includes(dateStr);
-    }
-    
-    return task.status === 'completed' && task.date === dateStr;
-  };
-
   const mapRawTask = (d) => {
     const mappedItem = mapFromDb(d);
     return {
@@ -665,14 +554,6 @@ export default function App() {
     return now.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }) + ' @ ' + now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   };
 
-  const addDaysToDateStr = (dateStr, days) => {
-    if (!dateStr) return '';
-    const parts = dateStr.split('-');
-    const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-    d.setDate(d.getDate() + days);
-    return formatDateKey(d);
-  };
-
   const handlePrevDate = () => {
     const d = new Date(currentDate);
     if (currentView === 'day' || ((currentView === 'list' || currentView === 'completed') && listScope === 'day')) {
@@ -699,13 +580,6 @@ export default function App() {
 
   const handleToday = () => {
     setCurrentDate(new Date());
-  };
-
-  const getWeekStart = (d) => {
-    const temp = new Date(d);
-    const day = temp.getDay();
-    temp.setDate(temp.getDate() - day);
-    return temp;
   };
 
   const getHeaderTitle = () => {
@@ -1153,21 +1027,6 @@ export default function App() {
     setMemberSlackId(member.slackUserId || '');
     setMemberRole(member.role);
     setMemberColor(member.color || '#2A9D8F');
-  };
-
-  const handleSaveMember = async () => {
-    if (!memberName.trim()) return alert('Please enter a name.');
-    const initials = memberName.split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2);
-
-    if (editingMemberId) {
-      await supabase.from('profiles').update({
-        name: memberName,
-        initials,
-        role: memberRole,
-        color: memberColor,
-        slack_user_id: memberSlackId.trim() || null
-      }).eq('id', editingMemberId);
-    }
   };
 
   const handleDeleteMember = async (id, name) => {
@@ -2686,7 +2545,6 @@ export default function App() {
           memberColor={memberColor}
           setMemberColor={setMemberColor}
           handleDeleteMember={handleDeleteMember}
-          handleSaveMember={handleSaveMember}
           newCompanyInput={newCompanyInput}
           setNewCompanyInput={setNewCompanyInput}
           handleAddCompany={handleAddCompany}

@@ -1,7 +1,7 @@
 // src/components/settings/PropertiesQcModal.tsx
 // @ts-nocheck
 import { useState, useEffect, useRef } from 'react';
-import { compressImage } from '../../utils';
+import { compressImage, API_BASE_URL } from '../../utils';
 import { supabase } from '../../supabaseClient';
 
 export default function PropertiesQcModal({
@@ -104,9 +104,8 @@ export default function PropertiesQcModal({
     setIsSyncingIcal(true);
     try {
       const payload = specificUnitId ? { unitId: specificUnitId } : {};
-      const endpoint = 'https://tasky-app-gilt.vercel.app/api/sync-ical';
 
-      const res = await fetch(endpoint, {
+      const res = await fetch(`${API_BASE_URL}/api/sync-ical`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)

@@ -2,6 +2,7 @@
 // @ts-nocheck
 import { useState, useEffect } from 'react';
 import { supabase } from '../../supabaseClient';
+import { API_BASE_URL } from '../../utils';
 
 export default function SlackReportsSection({
   userRole,
@@ -113,7 +114,7 @@ export default function SlackReportsSection({
     try {
       let response;
       try {
-        response = await fetch('https://tasky-app-gilt.vercel.app/api/dispatch', {
+        response = await fetch(`${API_BASE_URL}/api/dispatch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -202,7 +203,7 @@ export default function SlackReportsSection({
     try {
       let response;
       try {
-        response = await fetch('https://tasky-app-gilt.vercel.app/api/eod-report', {
+        response = await fetch(`${API_BASE_URL}/api/eod-report`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)

@@ -2,9 +2,154 @@
 // @ts-nocheck
 import { supabase } from './supabaseClient';
 
+// --- CENTRALIZED BACKEND API ENDPOINT ---
+export const API_BASE_URL = 'https://tasky-app-gilt.vercel.app';
+
 // --- STATIC CALENDAR HELPERS ---
 export const daysOfWeek = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 export const minuteSubSlots = [0, 0.25, 0.5, 0.75];
+
+export const formatDateKey = (d) => {
+  if (!d || !(d instanceof Date) || isNaN(d.getTime())) return '';
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+export const addDaysToDateStr = (dateStr, days) => {
+  if (!dateStr) return '';
+  const parts = dateStr.split('-');
+  const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+  d.setDate(d.getDate() + days);
+  return formatDateKey(d);
+};
+
+export const getWeekStart = (d) => {
+  const temp = new Date(d);
+  const day = temp.getDay();
+  temp.setDate(temp.getDate() - day);
+  return temp;
+};
+
+// --- RECURRENCE & SCHEDULE ENGINE ---
+export const isTaskScheduledOnDay = (task, dayOfWeekStr, dateStr) => {
+  if (!task) return false;
+  if (task.endDate && dateStr > task.endDate) return false;
+
+  if (task.recurrenceType === 'fixed') {
+    const rescheduledMap = task.rescheduledDates || {};
+    const isRescheduledTarget = Object.values(rescheduledMap).includes(dateStr);
+    if (isRescheduledTarget) return true;
+
+    const startDate = task.date;
+    if (startDate && dateStr < startDate) return false;
+    if (!task.activeDays || !task.activeDays.includes(dayOfWeekStr)) return false;
+
+    const intervalWeeks = Math.max(1, Math.round((task.cadenceDays || 7) / 7));
+    if (intervalWeeks > 1 && startDate) {
+      const parseDate = (ds) => {
+        const [y, m, d] = ds.split('-').map(Number);
+        return new Date(y, m - 1, d);
+      };
+      const sDate = parseDate(startDate);
+      const cDate = parseDate(dateStr);
+
+      const sSunday = new Date(sDate);
+      sSunday.setDate(sDate.getDate() - sDate.getDay());
+
+      const cSunday = new Date(cDate);
+      cSunday.setDate(cDate.getDate() - cDate.getDay());
+
+      const msPerWeek = 7 * 24 * 60 * 60 * 1000;
+      const weeksDiff = Math.round((cSunday.getTime() - sSunday.getTime()) / msPerWeek);
+
+      if (weeksDiff % intervalWeeks !== 0) return false;
+    }
+
+    return true;
+  }
+  return task.date === dateStr;
+};
+
+export const getMissedDate = (task) => {
+  if (task.recurrenceType === 'once' || task.recurrenceType === 'completion') return task.date;
+  if (task.recurrenceType === 'fixed') {
+    const todayStr = formatDateKey(new Date());
+    const rescheduledMap = task.rescheduledDates || {};
+    const rescheduledTargets = Object.values(rescheduledMap)
+      .filter(d => d && d < todayStr && !(task.completedDates || []).includes(d) && !(task.exceptionDates || []).includes(d))
+      .sort();
+
+    if (rescheduledTargets.length > 0) {
+      return rescheduledTargets[0];
+    }
+
+    const maxLookback = Math.max(7, task.cadenceDays || 7);
+    for (let i = 1; i <= maxLookback; i++) {
+      const d = new Date();
+      d.setDate(d.getDate() - i);
+      const checkDateStr = formatDateKey(d);
+      if (rescheduledMap[checkDateStr]) continue;
+      const dayOfWeekStr = daysOfWeek[d.getDay()];
+      if (isTaskScheduledOnDay(task, dayOfWeekStr, checkDateStr)) {
+        return checkDateStr;
+      }
+    }
+  }
+  return task.date;
+};
+
+export const isTaskPastDue = (task) => {
+  if (!task.date || task.date.trim() === '') return false;
+  if (task.status === 'completed') return false;
+  const todayStr = formatDateKey(new Date());
+
+  if (task.recurrenceType === 'once' || task.recurrenceType === 'completion') {
+    return task.date < todayStr;
+  }
+
+  if (task.recurrenceType === 'fixed') {
+    const missedDate = getMissedDate(task);
+    if (missedDate && missedDate < todayStr) {
+      if (task.completedDates && task.completedDates.includes(missedDate)) return false;
+      if (task.exceptionDates && task.exceptionDates.includes(missedDate)) return false;
+      return true;
+    }
+    return false;
+  }
+  return false;
+};
+
+export const isTaskDueToday = (task, instanceDateStr = null) => {
+  if (!task || task.status === 'completed') return false;
+  const todayStr = formatDateKey(new Date());
+  const dateToCheck = instanceDateStr || task.date;
+  return dateToCheck === todayStr;
+};
+
+export const isTaskActiveOnDay = (task, dayOfWeekStr, dateStr) => {
+  if (!task) return false;
+  if (task.status === 'completed') return false;
+  if (task.completedDates && task.completedDates.includes(dateStr)) return false;
+  if (task.exceptionDates && task.exceptionDates.includes(dateStr)) return false;
+  if (task.rescheduledDates && task.rescheduledDates[dateStr]) return false;
+
+  return isTaskScheduledOnDay(task, dayOfWeekStr, dateStr);
+};
+
+export const isTaskCompletedOnDay = (task, dateStr) => {
+  if (!task) return false;
+
+  if (task.completedDates && task.completedDates.length > 0) {
+    if (task.recurrenceType === 'once') {
+      return task.completedDates[0] === dateStr;
+    }
+    return task.completedDates.includes(dateStr);
+  }
+
+  return task.status === 'completed' && task.date === dateStr;
+};
 
 // --- IMAGE COMPRESSION ENGINE ---
 export const compressImage = (file: File, maxWidth: number, maxHeight: number, quality: number): Promise<File> => {
@@ -225,14 +370,7 @@ export const sendNativePush = async ({ targetType, targetValue, title, message }
   }
 };
 
-export const formatDateKey = (d) => {
-  if (!d || !(d instanceof Date) || isNaN(d.getTime())) return '';
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-};
-
+// --- DATABASE SERIALIZATION ---
 export const mapToDb = (t) => {
   let dbPriority = t.priority || 'Routine';
   if (dbPriority === 'Standard') {
@@ -363,7 +501,7 @@ export const mapFromDb = (r) => {
   };
 };
 
-// --- TIME FORMATTING HELPERS ---
+// --- TIME & STYLING HELPERS ---
 export const timeToDecimal = (timeStr) => {
   if (!timeStr) return 9;
   const [h, m] = timeStr.split(':').map(Number);
