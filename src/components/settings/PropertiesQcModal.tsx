@@ -1,7 +1,7 @@
 // src/components/settings/PropertiesQcModal.tsx
 // @ts-nocheck
 import { useState, useEffect, useRef } from 'react';
-import { compressImage, API_BASE_URL } from '../../utils';
+import { compressImage, deleteStorageUrls, API_BASE_URL } from '../../utils';
 import { supabase } from '../../supabaseClient';
 
 export default function PropertiesQcModal({
@@ -48,6 +48,7 @@ export default function PropertiesQcModal({
   const [ruleTitle, setRuleTitle] = useState('');
   const [ruleDescription, setRuleDescription] = useState('');
   const [ruleRefImageUrl, setRuleRefImageUrl] = useState('');
+  const [originalRuleRefImageUrl, setOriginalRuleRefImageUrl] = useState('');
   const [isUploadingRefImg, setIsUploadingRefImg] = useState(false);
   const [isDraggingRefImg, setIsDraggingRefImg] = useState(false);
   const [isSavingRule, setIsSavingRule] = useState(false);
@@ -339,6 +340,12 @@ export default function PropertiesQcModal({
       const { error: upErr } = await supabase.storage.from('task-proofs').upload(fileName, compressed);
       if (upErr) throw upErr;
       const { data } = supabase.storage.from('task-proofs').getPublicUrl(fileName);
+
+      // Clean up unsaved replacement photo if user uploaded multiple times before saving
+      if (ruleRefImageUrl && ruleRefImageUrl !== originalRuleRefImageUrl) {
+        await deleteStorageUrls([ruleRefImageUrl]);
+      }
+
       setRuleRefImageUrl(data.publicUrl);
     } catch (err) {
       alert(`Reference photo upload failed: ${err.message}`);
@@ -348,12 +355,16 @@ export default function PropertiesQcModal({
     }
   };
 
-  const resetRuleForm = () => {
+  const resetRuleForm = async (discardUnsavedUpload = true) => {
+    if (discardUnsavedUpload && ruleRefImageUrl && ruleRefImageUrl !== originalRuleRefImageUrl) {
+      await deleteStorageUrls([ruleRefImageUrl]);
+    }
     setEditingRuleId(null);
     setRuleAreaName('');
     setRuleTitle('');
     setRuleDescription('');
     setRuleRefImageUrl('');
+    setOriginalRuleRefImageUrl('');
     setIsDraggingRefImg(false);
   };
 
@@ -364,6 +375,7 @@ export default function PropertiesQcModal({
     setRuleTitle(rule.rule_title || '');
     setRuleDescription(rule.rule_description || '');
     setRuleRefImageUrl(rule.reference_image_url || '');
+    setOriginalRuleRefImageUrl(rule.reference_image_url || '');
   };
 
   const handleSaveQcRule = async () => {
@@ -371,13 +383,14 @@ export default function PropertiesQcModal({
       return alert('Blueprint, Area Name, Rule Title, and Instructions are all required.');
     }
     setIsSavingRule(true);
+    const nextRefUrl = ruleRefImageUrl.trim();
     const payload = {
       blueprint: ruleBlueprint.trim(),
       area_name: ruleAreaName.trim(),
       rule_title: ruleTitle.trim(),
       rule_description: ruleDescription.trim(),
       requires_balcony: false,
-      reference_image_url: ruleRefImageUrl.trim(),
+      reference_image_url: nextRefUrl,
       active: true
     };
 
@@ -385,11 +398,14 @@ export default function PropertiesQcModal({
       if (editingRuleId) {
         const { error } = await supabase.from('ai_qc_rules').update(payload).eq('id', editingRuleId);
         if (error) throw error;
+        if (originalRuleRefImageUrl && originalRuleRefImageUrl !== nextRefUrl) {
+          await deleteStorageUrls([originalRuleRefImageUrl]);
+        }
       } else {
         const { error } = await supabase.from('ai_qc_rules').insert(payload);
         if (error) throw error;
       }
-      resetRuleForm();
+      await resetRuleForm(false);
       await fetchPropertiesAndQc();
     } catch (err) {
       alert(`Error saving AI QC rule: ${err.message}`);
@@ -400,8 +416,11 @@ export default function PropertiesQcModal({
 
   const handleDeleteRule = async (rule) => {
     if (!window.confirm(`Delete QC rule "${rule.rule_title}"?`)) return;
+    if (rule.reference_image_url) {
+      await deleteStorageUrls([rule.reference_image_url]);
+    }
     await supabase.from('ai_qc_rules').delete().eq('id', rule.id);
-    if (editingRuleId === rule.id) resetRuleForm();
+    if (editingRuleId === rule.id) await resetRuleForm(false);
     fetchPropertiesAndQc();
   };
 
@@ -462,7 +481,7 @@ export default function PropertiesQcModal({
                   {editingRuleId ? '✏️ Edit AI QC Rule' : '+ Add Modular AI QC Rule'}
                 </span>
                 {editingRuleId && (
-                  <button type="button" onClick={resetRuleForm} className="text-xs text-gray-500 hover:underline font-bold">
+                  <button type="button" onClick={() => resetRuleForm(true)} className="text-xs text-gray-500 hover:underline font-bold">
                     Cancel Edit
                   </button>
                 )}

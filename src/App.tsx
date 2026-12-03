@@ -7,6 +7,8 @@ import {
   daysOfWeek,
   minuteSubSlots,
   compressImage,
+  extractTaskProofUrls,
+  deleteStorageUrls,
   syncPushSubscriptionSilently,
   sendNativePush,
   formatDateKey,
@@ -1078,6 +1080,8 @@ export default function App() {
     setActiveCompanyFilters(prev => prev.filter(c => c !== nameToDelete));
 
     if (deleteTasksToo) {
+      const orphanUrls = tasksUsingCompany.flatMap(t => extractTaskProofUrls(t.comments));
+      if (orphanUrls.length > 0) await deleteStorageUrls(orphanUrls);
       setTasks(prev => prev.filter(t => t.company !== nameToDelete));
       await supabase.from('tasks').delete().eq('company', nameToDelete);
     }
@@ -1453,6 +1457,13 @@ export default function App() {
   const handleDeleteTask = async (id) => {
     const taskToDelete = tasks.find(t => t.id === id);
     setTasks(tasks.filter(t => t.id !== id));
+
+    if (taskToDelete?.comments) {
+      const proofUrls = extractTaskProofUrls(taskToDelete.comments);
+      if (proofUrls.length > 0) {
+        await deleteStorageUrls(proofUrls);
+      }
+    }
     
     const { error } = await supabase.from('tasks').delete().eq('id', id);
     if (error) console.error('Supabase Delete Error:', error);

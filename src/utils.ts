@@ -32,6 +32,34 @@ export const getWeekStart = (d) => {
   return temp;
 };
 
+// --- STORAGE HYGIENE HELPERS ---
+export const extractTaskProofUrls = (comments = []) => {
+  if (!Array.isArray(comments)) return [];
+  const urls = [];
+  const urlRegex = /(https?:\/\/[^\s]+)/g;
+  for (const comment of comments) {
+    if (typeof comment !== 'string') continue;
+    const matches = comment.match(urlRegex);
+    if (matches) urls.push(...matches);
+  }
+  return [...new Set(urls)];
+};
+
+export const deleteStorageUrls = async (urls = []) => {
+  if (!Array.isArray(urls) || urls.length === 0) return;
+  const marker = '/storage/v1/object/public/task-proofs/';
+  const filePaths = urls
+    .filter(u => typeof u === 'string' && u.includes(marker))
+    .map(u => decodeURIComponent(u.split(marker)[1].split('?')[0]))
+    .filter(Boolean);
+
+  if (filePaths.length === 0) return;
+  const { error } = await supabase.storage.from('task-proofs').remove([...new Set(filePaths)]);
+  if (error) {
+    console.warn('Storage cleanup warning:', error.message);
+  }
+};
+
 // --- RECURRENCE & SCHEDULE ENGINE ---
 export const isTaskScheduledOnDay = (task, dayOfWeekStr, dateStr) => {
   if (!task) return false;
