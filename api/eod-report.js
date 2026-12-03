@@ -73,7 +73,7 @@ export default async function handler(req, res) {
 
     const { data: allTasks, error: tasksErr } = await supabase
       .from('tasks')
-      .select('id, title, status, date, completed_dates, assignees');
+      .select('id, title, company, status, date, completed_dates, assignees');
 
     if (tasksErr) throw tasksErr;
 
@@ -104,7 +104,12 @@ export default async function handler(req, res) {
 
       const taskLines =
         empTasks.length > 0
-          ? empTasks.map(t => `• ${t.title}`).join('\n')
+          ? empTasks
+              .map(t => {
+                const companyTag = (t.company || '').trim();
+                return companyTag ? `• ${t.title} (${companyTag})` : `• ${t.title}`;
+              })
+              .join('\n')
           : '• _None_';
 
       return `*${empName}*\nCompleted Tasks:\n${taskLines}`;
