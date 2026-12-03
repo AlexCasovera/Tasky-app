@@ -22,6 +22,7 @@ export default function TaskBuilder({
 }) {
   const [templates, setTemplates] = useState([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [isUpdatingTemplate, setIsUpdatingTemplate] = useState(false);
   const [properties, setProperties] = useState([]);
   const [propertyUnits, setPropertyUnits] = useState([]);
 
@@ -146,15 +147,7 @@ export default function TaskBuilder({
     }
   };
 
-  const handleSaveAsTemplate = async () => {
-    const templateName = window.prompt(
-      'Enter a Template Name (e.g., "Turnover Clean", "Clean QC"):\n\n(Note: Task Title can be left blank if it will be filled in automatically by iCal sync.)',
-      taskTitle.trim()
-    );
-    if (!templateName || !templateName.trim()) {
-      return alert('A Template Name is required to save a template.');
-    }
-
+  const buildTemplateFields = (cleanName) => {
     const startDec = timeToDecimal ? timeToDecimal(startTime) : null;
     const endDec = timeToDecimal ? timeToDecimal(endTime) : null;
     const dur = (startDec !== null && endDec !== null) ? Math.max(0.5, endDec - startDec) : null;
@@ -167,32 +160,50 @@ export default function TaskBuilder({
         completedDates: []
       }));
 
+    return {
+      payload: {
+        name: cleanName,
+        title: (taskTitle || '').trim(),
+        description: taskDesc,
+        company: taskCompany,
+        priority: taskPriority,
+        type: hasSpecificTime ? 'timed' : 'flexible',
+        start_time: hasSpecificTime ? startTime : null,
+        end_time: hasSpecificTime ? endTime : null,
+        start_hour: hasSpecificTime ? startDec : null,
+        duration: hasSpecificTime ? dur : null,
+        time_label: hasSpecificTime ? (formatTimeLabel ? formatTimeLabel(startTime, endTime) : `${startTime} - ${endTime}`) : 'All-Day',
+        requires_photo: Boolean(requiresPhoto),
+        requires_comment: Boolean(requiresComment),
+        require_checklist: Boolean(requireChecklist || validChecklist.length > 0),
+        checklist: validChecklist,
+        allow_deadline_change: Boolean(allowAssigneeDeadlineChange),
+        recurrence_type: recurrenceType,
+        active_days: activeDays,
+        cadence_days: Number(cadenceDays) || 7,
+        chained_steps: (chainedSteps || []).filter(s => s.title && s.title.trim() !== ''),
+        notify_on_complete: Boolean(notifyOnComplete),
+        notify_on_comment: Boolean(notifyOnComment),
+        notify_on_deadline_change: Boolean(notifyOnDeadlineChange),
+        notify_on_task_created: Boolean(notifyOnTaskCreated)
+      },
+      checklistCount: validChecklist.length
+    };
+  };
+
+  const handleSaveAsTemplate = async () => {
+    const templateName = window.prompt(
+      'Enter a NEW Template Name (e.g., "Turnover Clean", "Clean QC"):\n\n(Note: Task Title can be left blank if it will be filled in automatically by iCal sync.)',
+      taskTitle.trim()
+    );
+    if (!templateName || !templateName.trim()) {
+      return alert('A Template Name is required to save a template.');
+    }
+
+    const { payload, checklistCount } = buildTemplateFields(templateName.trim());
     const newTemplate = {
       id: `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      name: templateName.trim(),
-      title: (taskTitle || '').trim(),
-      description: taskDesc,
-      company: taskCompany,
-      priority: taskPriority,
-      type: hasSpecificTime ? 'timed' : 'flexible',
-      start_time: hasSpecificTime ? startTime : null,
-      end_time: hasSpecificTime ? endTime : null,
-      start_hour: hasSpecificTime ? startDec : null,
-      duration: hasSpecificTime ? dur : null,
-      time_label: hasSpecificTime ? (formatTimeLabel ? formatTimeLabel(startTime, endTime) : `${startTime} - ${endTime}`) : 'All-Day',
-      requires_photo: Boolean(requiresPhoto),
-      requires_comment: Boolean(requiresComment),
-      require_checklist: Boolean(requireChecklist || validChecklist.length > 0),
-      checklist: validChecklist,
-      allow_deadline_change: Boolean(allowAssigneeDeadlineChange),
-      recurrence_type: recurrenceType,
-      active_days: activeDays,
-      cadence_days: Number(cadenceDays) || 7,
-      chained_steps: (chainedSteps || []).filter(s => s.title && s.title.trim() !== ''),
-      notify_on_complete: Boolean(notifyOnComplete),
-      notify_on_comment: Boolean(notifyOnComment),
-      notify_on_deadline_change: Boolean(notifyOnDeadlineChange),
-      notify_on_task_created: Boolean(notifyOnTaskCreated)
+      ...payload
     };
 
     const { error } = await supabase.from('task_templates').insert(newTemplate);
@@ -201,7 +212,47 @@ export default function TaskBuilder({
     } else {
       await fetchTemplates();
       setSelectedTemplateId(newTemplate.id);
-      alert(`Template "${templateName.trim()}" saved with ${validChecklist.length} checklist item(s)!`);
+      alert(`New template "${templateName.trim()}" saved with ${checklistCount} checklist item(s)!`);
+    }
+  };
+
+  const handleUpdateCurrentTemplate = async () => {
+    if (!selectedTemplateId) return;
+    const currentTmpl = templates.find(t => String(t.id) === String(selectedTemplateId));
+    const currentLabel = (currentTmpl?.name || currentTmpl?.title || '').trim();
+
+    const confirmedName = window.prompt(
+      'Update this existing template in place (preserves all linked property units).\n\nConfirm or edit the Template Name:',
+      currentLabel
+    );
+    if (!confirmedName || !confirmedName.trim()) return;
+
+    const cleanName = confirmedName.trim();
+    const { payload, checklistCount } = buildTemplateFields(cleanName);
+
+    setIsUpdatingTemplate(true);
+    try {
+      const { error } = await supabase
+        .from('task_templates')
+        .update(payload)
+        .eq('id', selectedTemplateId);
+
+      if (error) {
+        alert(`Error updating template: ${error.message}`);
+        return;
+      }
+
+      if (cleanName !== currentLabel) {
+        await supabase
+          .from('property_units')
+          .update({ default_template_title: cleanName })
+          .eq('default_template_id', String(selectedTemplateId));
+      }
+
+      await fetchTemplates();
+      alert(`✓ Template "${cleanName}" updated in place (${checklistCount} checklist item(s))!`);
+    } finally {
+      setIsUpdatingTemplate(false);
     }
   };
 
@@ -572,7 +623,17 @@ export default function TaskBuilder({
         </div>
       </div>
 
-      <div className="mt-auto pt-6 border-t border-gray-300 flex justify-end gap-3">
+      <div className="mt-auto pt-6 border-t border-gray-300 flex justify-end gap-3 flex-wrap">
+        {selectedTemplateId && (
+          <button
+            type="button"
+            disabled={isUpdatingTemplate}
+            onClick={handleUpdateCurrentTemplate}
+            className="bg-blue-50 text-blue-900 border border-blue-300 px-5 py-3 rounded font-bold shadow-xs hover:bg-blue-100 transition text-sm flex items-center gap-2 disabled:opacity-50"
+          >
+            🔄 {isUpdatingTemplate ? 'Updating...' : 'Update Template'}
+          </button>
+        )}
         <button 
           type="button" 
           onClick={handleSaveAsTemplate} 

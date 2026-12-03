@@ -18,6 +18,7 @@ export default function TaskInspectorModal({
   const [isPausingTask, setIsPausingTask] = useState(false);
   const [eodPauseReason, setEodPauseReason] = useState('');
   const [showReopenSeriesPrompt, setShowReopenSeriesPrompt] = useState(false);
+  const [isReassigningCleaner, setIsReassigningCleaner] = useState(false);
 
   useEffect(() => {
     if (!selectedTask) return;
@@ -77,6 +78,59 @@ export default function TaskInspectorModal({
   };
 
   if (!selectedTask) return null;
+
+  const isTurnoverTask = selectedTask.taskType === 'turnover' || Boolean(selectedTask.icalUnitId);
+
+  const handleQuickAssignTurnover = async (newCleanerName) => {
+    if (!newCleanerName || isReassigningCleaner) return;
+    const currentAssignees = selectedTask.assignees || [];
+    if (currentAssignees.length === 1 && currentAssignees[0] === newCleanerName) return;
+
+    setIsReassigningCleaner(true);
+    try {
+      const assignNote = `👤 Assigned to ${newCleanerName} by ${currentUserName} [${getCurrentTimestamp()}]`;
+      const updatedAssignees = [newCleanerName];
+      const updatedComments = [...(selectedTask.comments || []), assignNote];
+
+      const updatedTask = {
+        ...selectedTask,
+        assignees: updatedAssignees,
+        comments: updatedComments
+      };
+
+      setSelectedTask(updatedTask);
+      setSelectedAssignees(updatedAssignees);
+      setTasks(prev => prev.map(t => (t.id === updatedTask.id ? updatedTask : t)));
+
+      const { error } = await supabase
+        .from('tasks')
+        .update({
+          assignees: updatedAssignees,
+          comments: updatedComments
+        })
+        .eq('id', updatedTask.id);
+
+      if (error) {
+        alert(`Error reassigning cleaner: ${error.message}`);
+        return;
+      }
+
+      if (newCleanerName !== currentUserName) {
+        await dispatchNotification(
+          'userName',
+          newCleanerName,
+          'new_task',
+          `🛏️ Turnover Assigned: "${selectedTask.title}" (${selectedInstanceDate || selectedTask.date})`,
+          '🛏️ Turnover Clean Assigned',
+          `${currentUserName} assigned you "${selectedTask.title}" for ${selectedInstanceDate || selectedTask.date}.`,
+          selectedTask.id,
+          selectedInstanceDate || selectedTask.date
+        );
+      }
+    } finally {
+      setIsReassigningCleaner(false);
+    }
+  };
 
   const qcResultsMap = selectedTask.aiQcResults || {};
 
@@ -446,8 +500,29 @@ export default function TaskInspectorModal({
               <p className="text-sm text-gray-600 bg-white p-3 rounded border border-gray-200">{selectedTask.desc}</p>
             )}
 
-            <div className="flex justify-between text-xs text-gray-500 bg-gray-100 p-2 rounded">
-              <span>Assigned to: <strong>{selectedTask.assignees && selectedTask.assignees.length > 0 ? selectedTask.assignees.join(', ') : 'Unassigned (Backlog)'}</strong></span>
+            <div className="flex justify-between items-center flex-wrap gap-2 text-xs text-gray-500 bg-gray-100 p-2 rounded">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span>Assigned to: <strong>{selectedTask.assignees && selectedTask.assignees.length > 0 ? selectedTask.assignees.join(', ') : 'Unassigned (Backlog)'}</strong></span>
+
+                {/* ONE-CLICK CLEANER ROUTING (AUTOMATED TURNOVERS ONLY) */}
+                {userRole === 'admin' && isTurnoverTask && !isCurrentInstanceCompleted && (
+                  <div className="flex items-center gap-1.5 bg-teal-50 border border-teal-300 px-2 py-0.5 rounded">
+                    <span className="text-[10px] font-bold text-teal-900 uppercase">Assign Cleaner:</span>
+                    <select
+                      disabled={isReassigningCleaner}
+                      value={(selectedTask.assignees && selectedTask.assignees[0]) || ''}
+                      onChange={(e) => handleQuickAssignTurnover(e.target.value)}
+                      className="text-xs font-bold text-teal-950 bg-white border border-teal-300 rounded px-1.5 py-0.5 focus:outline-none cursor-pointer"
+                    >
+                      <option value="" disabled>Select Cleaner...</option>
+                      {teamMembers.map(m => (
+                        <option key={m.id} value={m.name}>{m.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
               <span>
                 {isCurrentInstanceCompleted && selectedTask.recurrenceType === 'once' ? 'Completed On:' : 'Occurrence Date:'} 
                 <strong> {isCurrentInstanceCompleted && selectedTask.recurrenceType === 'once' && selectedTask.completedDates?.length > 0 ? selectedTask.completedDates[0] : selectedInstanceDate}</strong>

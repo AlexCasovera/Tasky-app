@@ -452,6 +452,7 @@ export default function App() {
       checklist: typeof d.checklist === 'string' ? JSON.parse(d.checklist) : (d.checklist || []),
       propertyName: d.property_name || '',
       unitName: d.unit_name || '',
+      icalUnitId: d.ical_unit_id || null,
       requireAiQc: Boolean(d.require_ai_qc),
       aiQcStatus: d.ai_qc_status || 'none',
       aiQcResults: typeof d.ai_qc_results === 'string' ? JSON.parse(d.ai_qc_results) : (d.ai_qc_results || {}),
