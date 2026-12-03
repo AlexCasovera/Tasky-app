@@ -14,7 +14,6 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 }
 
-// Regex patterns to catch any variation of blocked, closed, owner, or maintenance dates
 const BLOCKED_PATTERNS = [
   /\bblock(ed|s|ing)?\b/i,
   /\bclose(d|s|ing)?\b/i,
@@ -107,6 +106,28 @@ function parseIcsEvents(icsText) {
   return events;
 }
 
+function hhmmToMinutes(hhmm, fallbackMins = 900) {
+  if (!hhmm || !hhmm.includes(':')) return fallbackMins;
+  const [h, m] = hhmm.split(':').map(Number);
+  if (isNaN(h) || isNaN(m)) return fallbackMins;
+  return h * 60 + m;
+}
+
+function minutesToHhmm(totalMins) {
+  const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.round(totalMins)));
+  const h = Math.floor(clamped / 60);
+  const m = clamped % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function format12Hour(hhmm) {
+  if (!hhmm || !hhmm.includes(':')) return hhmm || '';
+  const [h, m] = hhmm.split(':').map(Number);
+  const ampm = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${ampm}`;
+}
+
 async function notifyUser(supabase, targetName, type, bellText, pushTitle, pushBody, taskId = null, taskDate = null) {
   if (!targetName) return;
 
@@ -149,10 +170,7 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
-
+  if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST' && req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
   }
@@ -199,9 +217,18 @@ export default async function handler(req, res) {
       });
     }
 
-    const propertyManagerMap = new Map(
-      (properties || []).map(p => [p.name, (p.turnover_manager || '').trim()])
-    );
+    const propertyById = new Map((properties || []).map(p => [String(p.id), p]));
+    const propertyByName = new Map((properties || []).map(p => [p.name, p]));
+
+    const resolveTemplate = (tplId, tplTitle) => {
+      const cleanTitle = (tplTitle || '').trim();
+      return (
+        (templates || []).find(t => tplId && String(t.id) === String(tplId)) ||
+        (templates || []).find(t => cleanTitle && (t.name || '').trim() === cleanTitle) ||
+        (templates || []).find(t => cleanTitle && (t.title || '').trim() === cleanTitle) ||
+        null
+      );
+    };
 
     const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Phoenix' }).format(new Date());
     const horizonDate = new Date();
@@ -218,11 +245,23 @@ export default async function handler(req, res) {
     for (const unit of units) {
       if (!unit.ical_url || !unit.ical_url.startsWith('http')) continue;
 
-      const turnoverManager = propertyManagerMap.get(unit.property_name) || '';
+      const parentProp =
+        (unit.property_id && propertyById.get(String(unit.property_id))) ||
+        propertyByName.get(unit.property_name) ||
+        null;
+
+      const turnoverManager = (parentProp?.turnover_manager || '').trim();
       if (!turnoverManager) {
         warnings.push(`${unit.property_name}: Assign a Turnover Clean Manager before syncing.`);
         continue;
       }
+
+      const defaultCheckinTime = (parentProp?.default_checkin_time || '15:00').trim();
+
+      // Use this unit's Individual Room Timeline if enabled; otherwise use the Property Master Timeline
+      const propMasterStages = Array.isArray(parentProp?.workflow_stages) ? parentProp.workflow_stages : [];
+      const unitCustomStages = Array.isArray(unit.workflow_stages) ? unit.workflow_stages : [];
+      const effectiveStages = unit.use_custom_workflow ? unitCustomStages : propMasterStages;
 
       const bustUrl = `${unit.ical_url}${unit.ical_url.includes('?') ? '&' : '?'}nocache=${Date.now()}`;
       const icsRes = await fetch(bustUrl, {
@@ -240,40 +279,53 @@ export default async function handler(req, res) {
       const guestReservations = allEvents.filter(ev => !ev.isBlocked);
       const checkInDatesSet = new Set(guestReservations.map(ev => ev.checkInDate));
 
-      const rawSelectedTpl = (unit.default_template_title || 'Clean QC').trim();
-      const matchedTemplate =
-        (templates || []).find(t => String(t.id) === String(unit.default_template_id)) ||
-        (templates || []).find(t => (t.name || '').trim() === rawSelectedTpl) ||
-        (templates || []).find(t => (t.title || '').trim() === rawSelectedTpl) ||
-        null;
+      // --- RESOLVE CHECK-OUT TEMPLATE (Stage 1 of Effective Workflow, or Unit's Fallback Check-Out Template) ---
+      const stage1 = effectiveStages.length > 0 ? effectiveStages[0] : null;
+      const checkoutTpl = stage1
+        ? resolveTemplate(stage1.templateId, stage1.templateTitle)
+        : resolveTemplate(unit.default_template_id, unit.default_template_title || 'Clean QC');
 
-      const templateLabel = (
-        matchedTemplate?.name ||
-        rawSelectedTpl.replace(/\s*-\s*$/, '') ||
+      const checkoutTplLabel = (
+        checkoutTpl?.name ||
+        stage1?.templateTitle ||
+        (unit.default_template_title || 'Clean QC').replace(/\s*-\s*$/, '') ||
         'Clean QC'
       ).trim();
 
-      const customPrefix = (matchedTemplate?.title || '').trim();
-      const hasCustomPrefix =
-        customPrefix.length > 0 &&
-        customPrefix.replace(/\s*-\s*$/, '').toLowerCase() !== templateLabel.toLowerCase();
+      const checkoutPrefix = (checkoutTpl?.title || '').trim();
+      const hasCheckoutPrefix =
+        checkoutPrefix.length > 0 &&
+        checkoutPrefix.replace(/\s*-\s*$/, '').toLowerCase() !== checkoutTplLabel.toLowerCase();
 
-      const taskCompany = matchedTemplate?.company || unit.default_company || 'Casovera';
-      const taskDesc =
-        matchedTemplate?.description ||
-        matchedTemplate?.desc ||
+      const checkoutCompany = checkoutTpl?.company || unit.default_company || 'Casovera';
+      const checkoutDesc =
+        checkoutTpl?.description ||
         `Automated checkout task for ${unit.property_name} — ${unit.unit_name}.`;
 
-      const templateChecklist = Array.isArray(matchedTemplate?.checklist)
-        ? matchedTemplate.checklist.map(item => ({
+      const checkoutChecklist = Array.isArray(checkoutTpl?.checklist)
+        ? checkoutTpl.checklist.map(item => ({
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             text: typeof item === 'string' ? item : item.text || '',
             completedDates: []
           }))
         : [];
 
-      const requireChecklist = Boolean(matchedTemplate?.require_checklist ?? matchedTemplate?.requireChecklist ?? templateChecklist.length > 0);
-      const requireAiQc = Boolean(matchedTemplate?.require_ai_qc ?? matchedTemplate?.requireAiQc ?? false);
+      const checkoutStart = checkoutTpl?.start_time ? checkoutTpl.start_time.substring(0, 5) : '11:00';
+      const checkoutEnd = checkoutTpl?.end_time ? checkoutTpl.end_time.substring(0, 5) : '15:00';
+      const checkoutStartHr = checkoutTpl?.start_hour ?? 11;
+      const checkoutDur = checkoutTpl?.duration ?? 4;
+      const checkoutTimeLabel =
+        checkoutTpl?.time_label && checkoutTpl.time_label !== 'All-Day'
+          ? checkoutTpl.time_label
+          : `${format12Hour(checkoutStart)} - ${format12Hour(checkoutEnd)}`;
+
+      // --- RESOLVE OPTIONAL CHECK-IN PREP TEMPLATE ---
+      const hasCheckinSlot = Boolean(
+        unit.checkin_template_id || (unit.checkin_template_title && unit.checkin_template_title !== 'None')
+      );
+      const checkinTpl = hasCheckinSlot
+        ? resolveTemplate(unit.checkin_template_id, unit.checkin_template_title)
+        : null;
 
       const { data: existingTasks } = await supabase
         .from('tasks')
@@ -284,150 +336,280 @@ export default async function handler(req, res) {
       const activeFeedUids = new Set();
 
       for (const resv of guestReservations) {
-        if (resv.checkOutDate < todayStr || resv.checkOutDate > maxDateStr) continue;
+        // 1. CHECK-OUT / TURNOVER TASK (DTEND)
+        if (resv.checkOutDate >= todayStr && resv.checkOutDate <= maxDateStr) {
+          const legacyUid = `${unit.id}::${resv.uid}`;
+          const checkoutUid = `${unit.id}::${resv.uid}::checkout`;
+          const existing = existingByUid.get(checkoutUid) || existingByUid.get(legacyUid);
+          const effectiveUid = existing ? existing.ical_uid : checkoutUid;
+          activeFeedUids.add(effectiveUid);
 
-        const compositeUid = `${unit.id}::${resv.uid}`;
-        activeFeedUids.add(compositeUid);
+          const fullTaskTitle = hasCheckoutPrefix
+            ? `${checkoutPrefix} ${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim()
+            : `${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim();
 
-        // Short, scannable title: "Unit Name - Guest Name" (unless template specifies a distinct custom prefix)
-        const fullTaskTitle = hasCustomPrefix
-          ? `${customPrefix} ${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim()
-          : `${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim();
+          const isSameDayTurn = checkInDatesSet.has(resv.checkOutDate);
+          const priority = isSameDayTurn ? 'High' : 'Routine';
+          const turnTag = isSameDayTurn
+            ? `🔥 SAME-DAY TURNOVER (Next Check-in at ${format12Hour(defaultCheckinTime)})`
+            : 'Standard Turnover';
 
-        const isSameDayTurn = checkInDatesSet.has(resv.checkOutDate);
-        const priority = isSameDayTurn ? 'High' : 'Routine';
-        const turnTag = isSameDayTurn
-          ? '🔥 SAME-DAY TURNOVER (11:00 AM Checkout / 3:00 PM Check-in)'
-          : '11:00 AM Checkout';
+          if (!existing) {
+            const newTaskId = `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+            const newTaskPayload = {
+              id: newTaskId,
+              title: fullTaskTitle,
+              description: `${checkoutDesc}\n\n📅 Guest Checkout: ${resv.summary} (${resv.checkInDate} → ${resv.checkOutDate}) • ${turnTag}`,
+              company: checkoutCompany,
+              template_name: checkoutTplLabel,
+              assignees: [turnoverManager],
+              date: resv.checkOutDate,
+              date_scheduled: resv.checkOutDate,
+              start_time: checkoutStart,
+              end_time: checkoutEnd,
+              start_hour: checkoutStartHr,
+              duration: checkoutDur,
+              time_label: checkoutTimeLabel,
+              priority,
+              type: 'timed',
+              task_type: 'turnover',
+              status: 'pending',
+              require_checklist: Boolean(checkoutTpl?.require_checklist ?? checkoutChecklist.length > 0),
+              checklist: checkoutChecklist,
+              requires_photo: Boolean(checkoutTpl?.requires_photo ?? false),
+              requires_comment: Boolean(checkoutTpl?.requires_comment ?? false),
+              allow_deadline_change: true,
+              recurrence_type: 'once',
+              active_days: [],
+              cadence_days: 14,
+              notify_on_complete: true,
+              notify_on_comment: true,
+              notify_on_deadline_change: true,
+              notify_on_task_created: true,
+              comments: [
+                `🤖 Auto-created from iCal (${unit.property_name} — ${unit.unit_name}) for ${resv.summary} checkout • Assigned to ${turnoverManager}` +
+                (effectiveStages.length > 1 ? ` • Workflow Stage 1 of ${effectiveStages.length}` : '')
+              ],
+              chained_steps: [],
+              completed_dates: [],
+              exception_dates: [],
+              in_progress_dates: [],
+              paused_dates: [],
+              created_by: 'iCal Sync',
+              is_overdue: false,
+              overdue_notified: false,
+              is_long_term: false,
+              property_id: parentProp ? String(parentProp.id) : null,
+              property_name: unit.property_name,
+              unit_name: unit.unit_name,
+              require_ai_qc: Boolean(checkoutTpl?.require_ai_qc ?? false),
+              ai_qc_status: checkoutTpl?.require_ai_qc ? 'pending' : 'none',
+              ai_qc_results: {},
+              workflow_stage_index: 0,
+              workflow_stages: effectiveStages,
+              same_day_checkin_time: isSameDayTurn ? defaultCheckinTime : null,
+              ical_uid: checkoutUid,
+              ical_unit_id: unit.id
+            };
 
-        const existing = existingByUid.get(compositeUid);
+            const { error: insErr } = await supabase.from('tasks').insert(newTaskPayload);
+            if (insErr) {
+              warnings.push(`${unit.unit_name} (${resv.checkOutDate}): ${insErr.message}`);
+            } else {
+              createdCount++;
+              const list = managerNewBookings.get(turnoverManager) || [];
+              list.push(`${unit.unit_name} — ${resv.summary} (${resv.checkOutDate}${isSameDayTurn ? ' 🔥' : ''})`);
+              managerNewBookings.set(turnoverManager, list);
+            }
+          } else if (existing.status !== 'completed') {
+            const needsAssigneeBackfill = !Array.isArray(existing.assignees) || existing.assignees.length === 0;
+            const dateOrPriorityChanged = existing.date !== resv.checkOutDate || existing.priority !== priority;
+            const titleOrTagChanged =
+              existing.title !== fullTaskTitle ||
+              (existing.template_name || '') !== checkoutTplLabel ||
+              existing.company !== checkoutCompany ||
+              (existing.same_day_checkin_time || null) !== (isSameDayTurn ? defaultCheckinTime : null);
 
-        if (!existing) {
-          const newTaskId = `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-          const newTaskPayload = {
-            id: newTaskId,
-            title: fullTaskTitle,
-            description: `${taskDesc}\n\n📅 Guest Checkout: ${resv.summary} (${resv.checkInDate} → ${resv.checkOutDate}) • ${turnTag}`,
-            company: taskCompany,
-            template_name: templateLabel,
-            assignees: [turnoverManager],
-            date: resv.checkOutDate,
-            date_scheduled: resv.checkOutDate,
-            start_time: '11:00',
-            end_time: '15:00',
-            start_hour: 11,
-            duration: 4,
-            time_label: '11:00 AM - 03:00 PM',
-            priority,
-            type: 'timed',
-            task_type: 'turnover',
-            status: 'pending',
-            require_checklist: requireChecklist,
-            checklist: templateChecklist,
-            requires_photo: Boolean(matchedTemplate?.requires_photo ?? matchedTemplate?.requiresPhoto ?? false),
-            requires_comment: Boolean(matchedTemplate?.requires_comment ?? matchedTemplate?.requiresComment ?? false),
-            allow_deadline_change: true,
-            recurrence_type: 'once',
-            active_days: [],
-            cadence_days: 14,
-            notify_on_complete: true,
-            notify_on_comment: true,
-            notify_on_deadline_change: true,
-            notify_on_task_created: true,
-            comments: [`🤖 Auto-created from iCal (${unit.property_name} — ${unit.unit_name}) for ${resv.summary} checkout • Assigned to ${turnoverManager}`],
-            chained_steps: [],
-            completed_dates: [],
-            exception_dates: [],
-            in_progress_dates: [],
-            paused_dates: [],
-            created_by: 'iCal Sync',
-            is_overdue: false,
-            overdue_notified: false,
-            is_long_term: false,
-            property_name: unit.property_name,
-            unit_name: unit.unit_name,
-            require_ai_qc: requireAiQc,
-            ai_qc_status: requireAiQc ? 'pending' : 'none',
-            ai_qc_results: {},
-            ical_uid: compositeUid,
-            ical_unit_id: unit.id
-          };
+            if (dateOrPriorityChanged || needsAssigneeBackfill || titleOrTagChanged) {
+              const oldDate = existing.date;
+              const nextAssignees = needsAssigneeBackfill ? [turnoverManager] : existing.assignees;
+              const syncNote = dateOrPriorityChanged
+                ? `🔄 iCal Sync updated checkout from ${oldDate} to ${resv.checkOutDate} (${turnTag})`
+                : titleOrTagChanged
+                ? `🏷️ iCal Sync updated details for "${fullTaskTitle}" (${checkoutTplLabel})`
+                : `👤 Auto-assigned to Turnover Clean Manager ${turnoverManager}`;
 
-          const { error: insErr } = await supabase.from('tasks').insert(newTaskPayload);
-          if (insErr) {
-            warnings.push(`${unit.unit_name} (${resv.checkOutDate}): ${insErr.message}`);
-          } else {
-            createdCount++;
-            const list = managerNewBookings.get(turnoverManager) || [];
-            list.push(`${unit.unit_name} — ${resv.summary} (${resv.checkOutDate}${isSameDayTurn ? ' 🔥' : ''})`);
-            managerNewBookings.set(turnoverManager, list);
-          }
-        } else if (existing.status !== 'completed') {
-          const needsAssigneeBackfill = !Array.isArray(existing.assignees) || existing.assignees.length === 0;
-          const dateOrPriorityChanged = existing.date !== resv.checkOutDate || existing.priority !== priority;
-          const titleOrTagChanged =
-            existing.title !== fullTaskTitle ||
-            (existing.template_name || '') !== templateLabel ||
-            existing.company !== taskCompany;
+              await supabase
+                .from('tasks')
+                .update({
+                  title: fullTaskTitle,
+                  company: checkoutCompany,
+                  template_name: checkoutTplLabel,
+                  date: resv.checkOutDate,
+                  date_scheduled: resv.checkOutDate,
+                  priority,
+                  assignees: nextAssignees,
+                  task_type: 'turnover',
+                  property_id: parentProp ? String(parentProp.id) : null,
+                  workflow_stages: effectiveStages,
+                  same_day_checkin_time: isSameDayTurn ? defaultCheckinTime : null,
+                  comments: [...(existing.comments || []), syncNote]
+                })
+                .eq('id', existing.id);
 
-          if (dateOrPriorityChanged || needsAssigneeBackfill || titleOrTagChanged) {
-            const oldDate = existing.date;
-            const nextAssignees = needsAssigneeBackfill ? [turnoverManager] : existing.assignees;
-            const syncNote = dateOrPriorityChanged
-              ? `🔄 iCal Sync updated checkout from ${oldDate} to ${resv.checkOutDate} (${turnTag})`
-              : titleOrTagChanged
-              ? `🏷️ iCal Sync updated title/tags to "${fullTaskTitle}" (${templateLabel})`
-              : `👤 Auto-assigned to Turnover Clean Manager ${turnoverManager}`;
+              updatedCount++;
 
-            await supabase
-              .from('tasks')
-              .update({
-                title: fullTaskTitle,
-                company: taskCompany,
-                template_name: templateLabel,
-                date: resv.checkOutDate,
-                date_scheduled: resv.checkOutDate,
-                priority,
-                assignees: nextAssignees,
-                task_type: 'turnover',
-                comments: [...(existing.comments || []), syncNote]
-              })
-              .eq('id', existing.id);
-
-            updatedCount++;
-
-            if (dateOrPriorityChanged) {
-              await notifyUser(
-                supabase,
-                turnoverManager,
-                'schedule',
-                `🔄 Turnover Changed: "${fullTaskTitle}" moved ${oldDate} → ${resv.checkOutDate}`,
-                '🔄 Turnover Schedule Changed',
-                `${unit.unit_name} (${resv.summary}) shifted to ${resv.checkOutDate} (${isSameDayTurn ? 'Same-Day Turn' : 'Standard'}).`,
-                existing.id,
-                resv.checkOutDate
-              );
-
-              for (const cleaner of nextAssignees) {
-                if (cleaner !== turnoverManager) {
-                  await notifyUser(
-                    supabase,
-                    cleaner,
-                    'schedule',
-                    `🔄 Turnover Rescheduled: "${fullTaskTitle}" moved from ${oldDate} to ${resv.checkOutDate}`,
-                    '🔄 Assigned Clean Rescheduled',
-                    `${fullTaskTitle} moved to ${resv.checkOutDate}.`,
-                    existing.id,
-                    resv.checkOutDate
-                  );
-                }
+              if (dateOrPriorityChanged) {
+                await notifyUser(
+                  supabase,
+                  turnoverManager,
+                  'schedule',
+                  `🔄 Turnover Changed: "${fullTaskTitle}" moved ${oldDate} → ${resv.checkOutDate}`,
+                  '🔄 Turnover Schedule Changed',
+                  `${unit.unit_name} (${resv.summary}) shifted to ${resv.checkOutDate} (${isSameDayTurn ? 'Same-Day Turn' : 'Standard'}).`,
+                  existing.id,
+                  resv.checkOutDate
+                );
               }
             }
           }
         }
+
+        // 2. PRE-ARRIVAL CHECK-IN TASK (DTSTART)
+        if (checkinTpl && resv.checkInDate >= todayStr && resv.checkInDate <= maxDateStr) {
+          const checkinUid = `${unit.id}::${resv.uid}::checkin`;
+          activeFeedUids.add(checkinUid);
+
+          const checkinTplLabel = (checkinTpl.name || unit.checkin_template_title || 'Check-In Prep').trim();
+          const checkinPrefix = (checkinTpl.title || '').trim();
+          const hasCheckinPrefix =
+            checkinPrefix.length > 0 &&
+            checkinPrefix.replace(/\s*-\s*$/, '').toLowerCase() !== checkinTplLabel.toLowerCase();
+
+          const fullCheckinTitle = hasCheckinPrefix
+            ? `${checkinPrefix} ${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim()
+            : `${unit.unit_name} - ${resv.summary}`.replace(/\s+/g, ' ').trim();
+
+          const checkinAssignees =
+            Array.isArray(checkinTpl.assignees) && checkinTpl.assignees.length > 0
+              ? checkinTpl.assignees
+              : [turnoverManager];
+
+          // Calculate start/end window from Property Check-In Time minus unit's Check-In Lead-Time dropdown
+          const offsetMins = Number(unit.checkin_offset_minutes ?? 60);
+          const ciEndMins = hhmmToMinutes(defaultCheckinTime, 15 * 60);
+          let ciStart;
+          let ciEnd;
+          let ciStartHr;
+          let ciDur;
+          let ciTimeLabel;
+
+          if (offsetMins === -1 && checkinTpl.start_time && checkinTpl.end_time) {
+            ciStart = checkinTpl.start_time.substring(0, 5);
+            ciEnd = checkinTpl.end_time.substring(0, 5);
+            ciStartHr = checkinTpl.start_hour ?? hhmmToMinutes(ciStart, 14 * 60) / 60;
+            ciDur = checkinTpl.duration ?? 1;
+            ciTimeLabel = checkinTpl.time_label || `${format12Hour(ciStart)} - ${format12Hour(ciEnd)}`;
+          } else {
+            const safeOffset = offsetMins > 0 ? offsetMins : 60;
+            const ciStartMins = Math.max(0, ciEndMins - safeOffset);
+            ciStart = minutesToHhmm(ciStartMins);
+            ciEnd = minutesToHhmm(ciEndMins);
+            ciStartHr = ciStartMins / 60;
+            ciDur = Math.max(0.5, safeOffset / 60);
+            ciTimeLabel = `${format12Hour(ciStart)} - ${format12Hour(ciEnd)}`;
+          }
+
+          const ciChecklist = Array.isArray(checkinTpl.checklist)
+            ? checkinTpl.checklist.map(item => ({
+                id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                text: typeof item === 'string' ? item : item.text || '',
+                completedDates: []
+              }))
+            : [];
+
+          const existingCi = existingByUid.get(checkinUid);
+          if (!existingCi) {
+            const newCiId = `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+            const ciPayload = {
+              id: newCiId,
+              title: fullCheckinTitle,
+              description: `${checkinTpl.description || `Pre-arrival check-in prep for ${unit.property_name} — ${unit.unit_name}.`}\n\n🛎️ Guest Arrival: ${resv.summary} (${resv.checkInDate} at ${format12Hour(defaultCheckinTime)})`,
+              company: checkinTpl.company || checkoutCompany,
+              template_name: checkinTplLabel,
+              assignees: checkinAssignees,
+              date: resv.checkInDate,
+              date_scheduled: resv.checkInDate,
+              start_time: ciStart,
+              end_time: ciEnd,
+              start_hour: ciStartHr,
+              duration: ciDur,
+              time_label: ciTimeLabel,
+              priority: checkinTpl.priority || 'Routine',
+              type: 'timed',
+              task_type: 'checkin',
+              status: 'pending',
+              require_checklist: Boolean(checkinTpl.require_checklist ?? ciChecklist.length > 0),
+              checklist: ciChecklist,
+              requires_photo: Boolean(checkinTpl.requires_photo ?? false),
+              requires_comment: Boolean(checkinTpl.requires_comment ?? false),
+              allow_deadline_change: true,
+              recurrence_type: 'once',
+              active_days: [],
+              cadence_days: 14,
+              notify_on_complete: true,
+              notify_on_comment: true,
+              notify_on_deadline_change: true,
+              notify_on_task_created: true,
+              comments: [`🛎️ Auto-created Check-In Prep from iCal (${unit.property_name} — ${unit.unit_name}) for ${resv.summary} arrival (${ciTimeLabel})`],
+              chained_steps: [],
+              completed_dates: [],
+              exception_dates: [],
+              in_progress_dates: [],
+              paused_dates: [],
+              created_by: 'iCal Sync',
+              is_overdue: false,
+              overdue_notified: false,
+              is_long_term: false,
+              property_id: parentProp ? String(parentProp.id) : null,
+              property_name: unit.property_name,
+              unit_name: unit.unit_name,
+              require_ai_qc: Boolean(checkinTpl.require_ai_qc ?? false),
+              ai_qc_status: checkinTpl.require_ai_qc ? 'pending' : 'none',
+              ai_qc_results: {},
+              ical_uid: checkinUid,
+              ical_unit_id: unit.id
+            };
+
+            const { error: ciErr } = await supabase.from('tasks').insert(ciPayload);
+            if (!ciErr) createdCount++;
+          } else if (
+            existingCi.status !== 'completed' &&
+            (existingCi.date !== resv.checkInDate ||
+              existingCi.start_time !== ciStart ||
+              existingCi.end_time !== ciEnd ||
+              existingCi.title !== fullCheckinTitle)
+          ) {
+            await supabase
+              .from('tasks')
+              .update({
+                title: fullCheckinTitle,
+                date: resv.checkInDate,
+                date_scheduled: resv.checkInDate,
+                start_time: ciStart,
+                end_time: ciEnd,
+                start_hour: ciStartHr,
+                duration: ciDur,
+                time_label: ciTimeLabel,
+                comments: [...(existingCi.comments || []), `🔄 iCal Sync updated check-in prep to ${resv.checkInDate} (${ciTimeLabel})`]
+              })
+              .eq('id', existingCi.id);
+            updatedCount++;
+          }
+        }
       }
 
-      // Auto-cancel uncompleted future tasks whose reservation disappeared or is now filtered as blocked
+      // Auto-cancel uncompleted future tasks whose reservation disappeared or was blocked
       for (const existing of existingTasks || []) {
         if (
           existing.status !== 'completed' &&
@@ -442,27 +624,12 @@ export default async function handler(req, res) {
             supabase,
             turnoverManager,
             'delete',
-            `🚫 Turnover Cancelled: "${existing.title}" on ${existing.date} was removed from the calendar.`,
-            '🚫 Guest Cancellation — Clean Removed',
+            `🚫 Reservation Cancelled: "${existing.title}" on ${existing.date} was removed from the calendar.`,
+            '🚫 Guest Cancellation — Task Removed',
             `${unit.unit_name} (${existing.date}) cancelled and removed from schedule.`,
             null,
             null
           );
-
-          for (const cleaner of existing.assignees || []) {
-            if (cleaner !== turnoverManager) {
-              await notifyUser(
-                supabase,
-                cleaner,
-                'delete',
-                `🚫 Clean Cancelled: "${existing.title}" on ${existing.date} was cancelled by guest.`,
-                '🚫 Assigned Clean Cancelled',
-                `${existing.title} on ${existing.date} has been cancelled and removed from your queue.`,
-                null,
-                null
-              );
-            }
-          }
         }
       }
 

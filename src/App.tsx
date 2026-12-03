@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from 'react';
 import { supabase } from './supabaseClient';
 import Auth from './Auth';
 import {
+  API_BASE_URL,
   daysOfWeek,
   minuteSubSlots,
   compressImage,
@@ -450,9 +451,13 @@ export default function App() {
       ...mappedItem,
       requireChecklist: d.require_checklist || false,
       checklist: typeof d.checklist === 'string' ? JSON.parse(d.checklist) : (d.checklist || []),
+      propertyId: d.property_id || null,
       propertyName: d.property_name || '',
       unitName: d.unit_name || '',
       icalUnitId: d.ical_unit_id || null,
+      workflowStageIndex: Number(d.workflow_stage_index || 0),
+      workflowStages: typeof d.workflow_stages === 'string' ? JSON.parse(d.workflow_stages) : (d.workflow_stages || []),
+      sameDayCheckinTime: d.same_day_checkin_time || null,
       requireAiQc: Boolean(d.require_ai_qc),
       aiQcStatus: d.ai_qc_status || 'none',
       aiQcResults: typeof d.ai_qc_results === 'string' ? JSON.parse(d.ai_qc_results) : (d.ai_qc_results || {}),
@@ -1636,7 +1641,220 @@ export default function App() {
 
     const hasIncompleteChecklist = selectedTask.requireChecklist && selectedTask.checklist?.some(item => !(item.completedDates || []).includes(selectedInstanceDate));
     const exceptionNote = (hasIncompleteChecklist && checklistException.trim()) ? `\n⚠️ Checklist Exception: ${checklistException.trim()}` : '';
-    const completionNote = `✅ Marked Complete by ${currentUserName} [${getCurrentTimestamp()}]${exceptionNote}`;
+    let completionNote = `✅ Marked Complete by ${currentUserName} [${getCurrentTimestamp()}]${exceptionNote}`;
+
+    const payloadQueue = [];
+
+    // --- PROPERTY / ROOM WORKFLOW TIMELINE ENGINE (STAGE 2+ & 30-MIN CHECK-IN CUTOFF) ---
+    let liveStages = Array.isArray(selectedTask.workflowStages) ? selectedTask.workflowStages : [];
+    let turnoverManagerName = '';
+    let effectiveCheckinTime = selectedTask.sameDayCheckinTime || null;
+
+    if (selectedTask.propertyId || selectedTask.propertyName) {
+      const propQuery = selectedTask.propertyId
+        ? supabase.from('properties').select('*').eq('id', selectedTask.propertyId).single()
+        : supabase.from('properties').select('*').eq('name', selectedTask.propertyName).single();
+      const { data: liveProp } = await propQuery;
+      if (liveProp) {
+        if (Array.isArray(liveProp.workflow_stages) && liveProp.workflow_stages.length > 0) {
+          liveStages = liveProp.workflow_stages;
+        }
+        turnoverManagerName = (liveProp.turnover_manager || '').trim();
+        if (effectiveCheckinTime && liveProp.default_checkin_time) {
+          effectiveCheckinTime = liveProp.default_checkin_time;
+        }
+      }
+    }
+
+    // Check if this specific room uses a Custom Individual Room Timeline
+    if (selectedTask.icalUnitId) {
+      const { data: liveUnit } = await supabase
+        .from('property_units')
+        .select('use_custom_workflow, workflow_stages')
+        .eq('id', selectedTask.icalUnitId)
+        .single();
+      if (liveUnit?.use_custom_workflow) {
+        liveStages = Array.isArray(liveUnit.workflow_stages) ? liveUnit.workflow_stages : [];
+      }
+    }
+
+    const currentStageIdx = Number(selectedTask.workflowStageIndex || 0);
+    const nextStageIdx = currentStageIdx + 1;
+
+    if (liveStages.length > nextStageIdx) {
+      const nextStage = liveStages[nextStageIdx];
+      const stageTargetDate = selectedInstanceDate || selectedTask.date || todayStrForCompletion;
+
+      // Check 30-minute pre-check-in cutoff if this stage requires room access on a same-day turn
+      let blockedByCheckinCutoff = false;
+      let currentAzTimeLabel = '';
+
+      if (nextStage.requiresRoomAccess && effectiveCheckinTime) {
+        const azDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Phoenix' }).format(new Date());
+        if (stageTargetDate <= azDateStr) {
+          const azTimeParts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'America/Phoenix',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false
+          }).format(new Date()).split(':').map(Number);
+
+          const nowMins = azTimeParts[0] * 60 + azTimeParts[1];
+          const [ciH, ciM] = effectiveCheckinTime.split(':').map(Number);
+          const checkinMins = ciH * 60 + ciM;
+          const cutoffMins = checkinMins - 30;
+
+          currentAzTimeLabel = new Date().toLocaleTimeString('en-US', {
+            timeZone: 'America/Phoenix',
+            hour: 'numeric',
+            minute: '2-digit'
+          });
+
+          if (nowMins > cutoffMins) {
+            blockedByCheckinCutoff = true;
+          }
+        }
+      }
+
+      if (blockedByCheckinCutoff) {
+        const haltMsg = `⚠️ Turnover Chain Halted — ${selectedTask.unitName || selectedTask.title}: Stage ${currentStageIdx + 1} (${selectedTask.templateName || selectedTask.title}) finished at ${currentAzTimeLabel} (within 30 mins of ${formatTimeLabel(effectiveCheckinTime, effectiveCheckinTime).split(' - ')[0]} check-in). Stopped before Stage ${nextStageIdx + 1} (${nextStage.templateTitle}).`;
+        completionNote += `\n${haltMsg}`;
+
+        const alertReceiver = turnoverManagerName || 'admin';
+        await dispatchNotification(
+          turnoverManagerName ? 'userName' : 'role',
+          alertReceiver,
+          'deadline',
+          haltMsg,
+          '⚠️ Turnover Chain Halted (Check-In Cutoff)',
+          haltMsg,
+          selectedTask.id,
+          stageTargetDate
+        );
+
+        if (turnoverManagerName) {
+          fetch(`${API_BASE_URL}/api/slack-alert`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              targetMemberName: turnoverManagerName,
+              message: haltMsg
+            })
+          }).catch(() => {});
+        }
+      } else {
+        // Fetch live template for next stage
+        let nextTpl = null;
+        if (nextStage.templateId) {
+          const { data: tplById } = await supabase
+            .from('task_templates')
+            .select('*')
+            .eq('id', nextStage.templateId)
+            .single();
+          nextTpl = tplById;
+        }
+        if (!nextTpl && nextStage.templateTitle) {
+          const { data: tplByName } = await supabase
+            .from('task_templates')
+            .select('*')
+            .eq('name', nextStage.templateTitle)
+            .limit(1)
+            .single();
+          nextTpl = tplByName;
+        }
+
+        const nextTplLabel = (nextTpl?.name || nextStage.templateTitle || 'Next Stage').trim();
+        const nextTplAssignees =
+          Array.isArray(nextTpl?.assignees) && nextTpl.assignees.length > 0
+            ? nextTpl.assignees
+            : turnoverManagerName
+            ? [turnoverManagerName]
+            : selectedTask.assignees;
+
+        const nextChecklist = Array.isArray(nextTpl?.checklist)
+          ? nextTpl.checklist.map(item => ({
+              id: generateTaskId(),
+              text: typeof item === 'string' ? item : item.text || '',
+              completedDates: []
+            }))
+          : [];
+
+        const unitPrefix = selectedTask.unitName ? `${selectedTask.unitName} - ` : '';
+        const nextStageTitle = `${unitPrefix}${nextTplLabel}`;
+
+        const spawnedStageTask = {
+          id: generateTaskId(),
+          title: nextStageTitle,
+          desc: nextTpl?.description || `Workflow Stage ${nextStageIdx + 1} of ${liveStages.length} triggered upon completion of "${selectedTask.title}".`,
+          company: nextTpl?.company || selectedTask.company,
+          templateName: nextTplLabel,
+          assignees: nextTplAssignees,
+          date: stageTargetDate,
+          endDate: null,
+          startTime: null,
+          endTime: null,
+          startHour: null,
+          duration: null,
+          timeLabel: 'All-Day',
+          priority: effectiveCheckinTime ? 'High' : (nextTpl?.priority || 'Standard'),
+          requireChecklist: Boolean(nextTpl?.require_checklist ?? nextChecklist.length > 0),
+          checklist: nextChecklist,
+          requiresPhoto: Boolean(nextTpl?.requires_photo ?? false),
+          requiresComment: Boolean(nextTpl?.requires_comment ?? false),
+          allowAssigneeDeadlineChange: Boolean(nextTpl?.allow_deadline_change ?? true),
+          recurrenceType: 'once',
+          activeDays: [],
+          cadenceDays: 14,
+          completedDates: [],
+          exceptionDates: [],
+          rescheduledDates: {},
+          inProgressDates: [],
+          pausedDates: [],
+          createdBy: currentUserName,
+          chainedSteps: [],
+          type: 'flexible',
+          taskType: 'turnover',
+          status: 'pending',
+          isOverdue: false,
+          parentTaskId: selectedTask.id,
+          parentTaskTitle: selectedTask.title,
+          parentInstanceDate: stageTargetDate,
+          notifyOnComplete: true,
+          notifyOnComment: true,
+          notifyOnDeadlineChange: true,
+          notifyOnTaskCreated: true,
+          isLongTerm: false,
+          propertyId: selectedTask.propertyId || null,
+          propertyName: selectedTask.propertyName || '',
+          unitName: selectedTask.unitName || '',
+          icalUnitId: selectedTask.icalUnitId || null,
+          workflowStageIndex: nextStageIdx,
+          workflowStages: liveStages,
+          sameDayCheckinTime: effectiveCheckinTime,
+          requireAiQc: Boolean(nextTpl?.require_ai_qc ?? false),
+          aiQcStatus: nextTpl?.require_ai_qc ? 'pending' : 'none',
+          aiQcResults: {},
+          comments: [
+            `⛓️ Workflow Stage ${nextStageIdx + 1} of ${liveStages.length} auto-spawned after "${selectedTask.title}" was completed by ${currentUserName} [${getCurrentTimestamp()}]`
+          ]
+        };
+
+        payloadQueue.push({ action: 'insert', data: spawnedStageTask });
+
+        (nextTplAssignees || []).forEach(assigneeName => {
+          dispatchNotification(
+            'userName',
+            assigneeName,
+            'subtask',
+            `⛓️ Ready for Stage ${nextStageIdx + 1}: "${nextStageTitle}" (${selectedTask.propertyName || selectedTask.company})`,
+            `⛓️ ${nextTplLabel} Ready`,
+            `"${selectedTask.title}" finished — "${nextStageTitle}" is now ready for you.`,
+            spawnedStageTask.id,
+            stageTargetDate
+          );
+        });
+      }
+    }
 
     let updatedTasks = tasks.map(t => {
       if (t.id === selectedTask.id) {
@@ -1680,8 +1898,6 @@ export default function App() {
         selectedInstanceDate
       );
     }
-
-    const payloadQueue = [];
 
     if (withFollowUp && completionPrompt) {
       const targetDate = completionPrompt.targetDate || formatDateKey(new Date());
@@ -1753,7 +1969,6 @@ export default function App() {
         );
       }
 
-      updatedTasks = [newAdHocTask, ...updatedTasks];
       payloadQueue.push({ action: 'insert', data: newAdHocTask });
       alert(`Sub task "${completionPrompt.title}" deployed to backlog/schedule for ${targetDate}.`);
     }
@@ -1775,7 +1990,6 @@ export default function App() {
         aiQcStatus: selectedTask.requireAiQc ? 'pending' : 'none',
         comments: [`🔄 Interval series re-deployed ${selectedTask.cadenceDays || 14} days after completion [${getCurrentTimestamp()}]`]
       };
-      updatedTasks = [nextInstanceTask, ...updatedTasks];
       payloadQueue.push({ action: 'insert', data: nextInstanceTask });
     }
 
@@ -1830,8 +2044,12 @@ export default function App() {
         aiQcStatus: 'none',
         comments: [`⚙️ Pre-configured workflow step triggered by "${selectedTask.title}" [${getCurrentTimestamp()}]`]
       };
-      updatedTasks = [chainedTask, ...updatedTasks];
       payloadQueue.push({ action: 'insert', data: chainedTask });
+    }
+
+    const newlyInserted = payloadQueue.filter(p => p.action === 'insert').map(p => p.data);
+    if (newlyInserted.length > 0) {
+      updatedTasks = [...newlyInserted, ...updatedTasks];
     }
 
     setTasks(updatedTasks);
@@ -1846,8 +2064,13 @@ export default function App() {
         ...mapToDb(p.data),
         require_checklist: p.data.requireChecklist,
         checklist: p.data.checklist,
+        property_id: p.data.propertyId || null,
         property_name: p.data.propertyName || '',
         unit_name: p.data.unitName || '',
+        ical_unit_id: p.data.icalUnitId || null,
+        workflow_stage_index: p.data.workflowStageIndex || 0,
+        workflow_stages: p.data.workflowStages || [],
+        same_day_checkin_time: p.data.sameDayCheckinTime || null,
         require_ai_qc: Boolean(p.data.requireAiQc),
         ai_qc_status: p.data.aiQcStatus || 'none'
       };
@@ -2069,9 +2292,14 @@ export default function App() {
 
     return (
       <div className="flex items-center gap-1 flex-wrap">
-        {(task.taskType === 'turnover' || task.icalUnitId) && (
+        {task.taskType === 'checkin' && (
+          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-300 uppercase">
+            🛎️ Check-In Prep
+          </span>
+        )}
+        {(task.taskType === 'turnover' || (task.icalUnitId && task.taskType !== 'checkin')) && (
           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-100 text-teal-900 border border-teal-300 uppercase">
-            🛏️ Turnover
+            🛏️ Turnover{Array.isArray(task.workflowStages) && task.workflowStages.length > 1 ? ` (${(task.workflowStageIndex || 0) + 1}/${task.workflowStages.length})` : ''}
           </span>
         )}
         {isPaused && (

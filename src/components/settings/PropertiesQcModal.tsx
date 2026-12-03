@@ -4,13 +4,22 @@ import { useState, useEffect, useRef } from 'react';
 import { compressImage, deleteStorageUrls, API_BASE_URL } from '../../utils';
 import { supabase } from '../../supabaseClient';
 
+const CHECKIN_LEAD_TIME_OPTIONS = [
+  { value: 30, label: '30 mins before Check-In' },
+  { value: 60, label: '1 hour before Check-In' },
+  { value: 90, label: '1.5 hours before Check-In' },
+  { value: 120, label: '2 hours before Check-In' },
+  { value: 180, label: '3 hours before Check-In' },
+  { value: -1, label: "Use Template's Fixed Time" }
+];
+
 export default function PropertiesQcModal({
   isOpen,
   onClose,
   currentUserName,
   teamMembers
 }) {
-  const [qcTab, setQcTab] = useState('properties'); // 'properties' | 'rules'
+  const [qcTab, setQcTab] = useState('properties');
   const [properties, setProperties] = useState([]);
   const [propertyUnits, setPropertyUnits] = useState([]);
   const [qcRules, setQcRules] = useState([]);
@@ -21,10 +30,18 @@ export default function PropertiesQcModal({
   const [newPropName, setNewPropName] = useState('');
   const [newPropNotes, setNewPropNotes] = useState('');
   const [newPropManager, setNewPropManager] = useState(() => currentUserName || teamMembers[0]?.name || '');
+  const [newPropCheckinTime, setNewPropCheckinTime] = useState('15:00');
+
   const [editingPropId, setEditingPropId] = useState(null);
   const [editPropName, setEditPropName] = useState('');
   const [editPropNotes, setEditPropNotes] = useState('');
   const [editPropManager, setEditPropManager] = useState('');
+  const [editPropCheckinTime, setEditPropCheckinTime] = useState('15:00');
+
+  // Workflow Stage Adder State (per property & per unit)
+  const [stageSelectByProp, setStageSelectByProp] = useState({});
+  const [stageSelectByUnit, setStageSelectByUnit] = useState({});
+  const [expandedUnitWorkflowId, setExpandedUnitWorkflowId] = useState(null);
 
   // New / Edit Unit State
   const [selectedPropForUnit, setSelectedPropForUnit] = useState('');
@@ -33,6 +50,8 @@ export default function PropertiesQcModal({
   const [newBlueprintTagInput, setNewBlueprintTagInput] = useState('');
   const [newUnitIcal, setNewUnitIcal] = useState('');
   const [newUnitTemplateTitle, setNewUnitTemplateTitle] = useState('Clean QC');
+  const [newUnitCheckinTemplateTitle, setNewUnitCheckinTemplateTitle] = useState('');
+  const [newUnitCheckinOffset, setNewUnitCheckinOffset] = useState(60);
 
   const [editingUnitId, setEditingUnitId] = useState(null);
   const [editUnitName, setEditUnitName] = useState('');
@@ -40,6 +59,8 @@ export default function PropertiesQcModal({
   const [editBlueprintTagInput, setEditBlueprintTagInput] = useState('');
   const [editUnitIcal, setEditUnitIcal] = useState('');
   const [editUnitTemplateTitle, setEditUnitTemplateTitle] = useState('Clean QC');
+  const [editUnitCheckinTemplateTitle, setEditUnitCheckinTemplateTitle] = useState('');
+  const [editUnitCheckinOffset, setEditUnitCheckinOffset] = useState(60);
 
   // New / Edit AI QC Rule Form
   const [editingRuleId, setEditingRuleId] = useState(null);
@@ -92,6 +113,138 @@ export default function PropertiesQcModal({
   }, [isOpen]);
 
   if (!isOpen) return null;
+
+  const findTemplateByLabel = (label) => {
+    const clean = (label || '').trim();
+    if (!clean) return null;
+    return savedTemplates.find(
+      t => (t.name || '').trim() === clean || (t.title || '').trim() === clean
+    ) || null;
+  };
+
+  const formatOffsetBadge = (mins) => {
+    const found = CHECKIN_LEAD_TIME_OPTIONS.find(o => Number(o.value) === Number(mins));
+    return found ? found.label : `${mins}m before Check-In`;
+  };
+
+  // --- PROPERTY MASTER WORKFLOW TIMELINE HANDLERS ---
+  const savePropertyStages = async (propId, nextStages) => {
+    setProperties(prev => prev.map(p => (p.id === propId ? { ...p, workflow_stages: nextStages } : p)));
+    const { error } = await supabase
+      .from('properties')
+      .update({ workflow_stages: nextStages })
+      .eq('id', propId);
+    if (error) alert(`Error updating property timeline: ${error.message}`);
+  };
+
+  const handleAddPropertyStage = async (prop) => {
+    const currentStages = Array.isArray(prop.workflow_stages) ? prop.workflow_stages : [];
+    const chosenLabel = stageSelectByProp[prop.id] || templateChoices[0];
+    const matchedTpl = findTemplateByLabel(chosenLabel);
+
+    const newStage = {
+      id: `${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      templateId: matchedTpl ? String(matchedTpl.id) : null,
+      templateTitle: (matchedTpl?.name || matchedTpl?.title || chosenLabel || 'Turnover Clean').trim(),
+      requiresRoomAccess: currentStages.length > 0
+    };
+
+    await savePropertyStages(prop.id, [...currentStages, newStage]);
+  };
+
+  const handleMovePropertyStage = async (prop, index, direction) => {
+    const stages = [...(Array.isArray(prop.workflow_stages) ? prop.workflow_stages : [])];
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= stages.length) return;
+    [stages[index], stages[targetIdx]] = [stages[targetIdx], stages[index]];
+    await savePropertyStages(prop.id, stages);
+  };
+
+  const handleToggleStageRoomAccess = async (prop, index) => {
+    const stages = (Array.isArray(prop.workflow_stages) ? prop.workflow_stages : []).map((st, idx) =>
+      idx === index ? { ...st, requiresRoomAccess: !st.requiresRoomAccess } : st
+    );
+    await savePropertyStages(prop.id, stages);
+  };
+
+  const handleRemovePropertyStage = async (prop, index) => {
+    const stages = (Array.isArray(prop.workflow_stages) ? prop.workflow_stages : []).filter((_, idx) => idx !== index);
+    await savePropertyStages(prop.id, stages);
+  };
+
+  // --- INDIVIDUAL UNIT WORKFLOW TIMELINE HANDLERS ---
+  const handleToggleUnitCustomWorkflow = async (unit, prop) => {
+    const nextCustom = !unit.use_custom_workflow;
+    const existingUnitStages = Array.isArray(unit.workflow_stages) ? unit.workflow_stages : [];
+    const propStages = Array.isArray(prop.workflow_stages) ? prop.workflow_stages : [];
+    const seededStages =
+      nextCustom && existingUnitStages.length === 0
+        ? propStages.map(s => ({ ...s, id: `${Date.now()}-${Math.random().toString(36).substring(2, 6)}` }))
+        : existingUnitStages;
+
+    setPropertyUnits(prev =>
+      prev.map(u =>
+        u.id === unit.id ? { ...u, use_custom_workflow: nextCustom, workflow_stages: seededStages } : u
+      )
+    );
+    if (nextCustom) setExpandedUnitWorkflowId(unit.id);
+
+    const { error } = await supabase
+      .from('property_units')
+      .update({
+        use_custom_workflow: nextCustom,
+        workflow_stages: seededStages
+      })
+      .eq('id', unit.id);
+
+    if (error) alert(`Error switching unit workflow mode: ${error.message}`);
+  };
+
+  const saveUnitStages = async (unitId, nextStages) => {
+    setPropertyUnits(prev =>
+      prev.map(u => (u.id === unitId ? { ...u, workflow_stages: nextStages } : u))
+    );
+    const { error } = await supabase
+      .from('property_units')
+      .update({ workflow_stages: nextStages })
+      .eq('id', unitId);
+    if (error) alert(`Error updating room workflow: ${error.message}`);
+  };
+
+  const handleAddUnitStage = async (unit) => {
+    const currentStages = Array.isArray(unit.workflow_stages) ? unit.workflow_stages : [];
+    const chosenLabel = stageSelectByUnit[unit.id] || templateChoices[0];
+    const matchedTpl = findTemplateByLabel(chosenLabel);
+
+    const newStage = {
+      id: `${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      templateId: matchedTpl ? String(matchedTpl.id) : null,
+      templateTitle: (matchedTpl?.name || matchedTpl?.title || chosenLabel || 'Turnover Clean').trim(),
+      requiresRoomAccess: currentStages.length > 0
+    };
+
+    await saveUnitStages(unit.id, [...currentStages, newStage]);
+  };
+
+  const handleMoveUnitStage = async (unit, index, direction) => {
+    const stages = [...(Array.isArray(unit.workflow_stages) ? unit.workflow_stages : [])];
+    const targetIdx = index + direction;
+    if (targetIdx < 0 || targetIdx >= stages.length) return;
+    [stages[index], stages[targetIdx]] = [stages[targetIdx], stages[index]];
+    await saveUnitStages(unit.id, stages);
+  };
+
+  const handleToggleUnitStageRoomAccess = async (unit, index) => {
+    const stages = (Array.isArray(unit.workflow_stages) ? unit.workflow_stages : []).map((st, idx) =>
+      idx === index ? { ...st, requiresRoomAccess: !st.requiresRoomAccess } : st
+    );
+    await saveUnitStages(unit.id, stages);
+  };
+
+  const handleRemoveUnitStage = async (unit, index) => {
+    const stages = (Array.isArray(unit.workflow_stages) ? unit.workflow_stages : []).filter((_, idx) => idx !== index);
+    await saveUnitStages(unit.id, stages);
+  };
 
   const handleTriggerIcalSync = async (specificUnitId = null) => {
     const missingMgrProps = properties.filter(p => !(p.turnover_manager || '').trim());
@@ -154,7 +307,9 @@ export default function PropertiesQcModal({
     const { error } = await supabase.from('properties').insert({
       name: newPropName.trim(),
       notes: newPropNotes.trim(),
-      turnover_manager: newPropManager.trim()
+      turnover_manager: newPropManager.trim(),
+      default_checkin_time: newPropCheckinTime || '15:00',
+      workflow_stages: []
     });
     if (error) return alert(`Error adding property: ${error.message}`);
     setNewPropName('');
@@ -167,6 +322,7 @@ export default function PropertiesQcModal({
     setEditPropName(prop.name || '');
     setEditPropNotes(prop.notes || '');
     setEditPropManager(prop.turnover_manager || currentUserName || teamMembers[0]?.name || '');
+    setEditPropCheckinTime(prop.default_checkin_time || '15:00');
   };
 
   const handleSaveEditProperty = async (prop) => {
@@ -179,7 +335,8 @@ export default function PropertiesQcModal({
       .update({
         name: trimmedName,
         notes: editPropNotes.trim(),
-        turnover_manager: editPropManager.trim()
+        turnover_manager: editPropManager.trim(),
+        default_checkin_time: editPropCheckinTime || '15:00'
       })
       .eq('id', prop.id);
 
@@ -198,9 +355,6 @@ export default function PropertiesQcModal({
     }
 
     setEditingPropId(null);
-    setEditPropName('');
-    setEditPropNotes('');
-    setEditPropManager('');
     fetchPropertiesAndQc();
   };
 
@@ -232,13 +386,6 @@ export default function PropertiesQcModal({
     setEditUnitBlueprints(prev => prev.filter(t => t !== tag));
   };
 
-  const findTemplateByLabel = (label) => {
-    const clean = (label || '').trim();
-    return savedTemplates.find(
-      t => (t.name || '').trim() === clean || (t.title || '').trim() === clean
-    );
-  };
-
   const handleCreateUnit = async () => {
     const parentProp = properties.find(p => p.id === selectedPropForUnit);
     if (!parentProp) return alert('Please select a parent property.');
@@ -254,6 +401,7 @@ export default function PropertiesQcModal({
     if (finalTags.length === 0) return alert('Add at least one Blueprint tag (e.g., Office, Studio, Balcony).');
 
     const matchedTpl = findTemplateByLabel(newUnitTemplateTitle);
+    const matchedCheckinTpl = findTemplateByLabel(newUnitCheckinTemplateTitle);
 
     const { error } = await supabase.from('property_units').insert({
       property_id: parentProp.id,
@@ -264,7 +412,12 @@ export default function PropertiesQcModal({
       ical_url: newUnitIcal.trim(),
       default_template_id: matchedTpl ? String(matchedTpl.id) : null,
       default_template_title: (matchedTpl?.name || matchedTpl?.title || newUnitTemplateTitle || 'Clean QC').trim(),
-      default_company: matchedTpl?.company || 'Casovera'
+      default_company: matchedTpl?.company || 'Casovera',
+      checkin_template_id: matchedCheckinTpl ? String(matchedCheckinTpl.id) : null,
+      checkin_template_title: matchedCheckinTpl ? (matchedCheckinTpl.name || matchedCheckinTpl.title).trim() : null,
+      checkin_offset_minutes: Number(newUnitCheckinOffset ?? 60),
+      use_custom_workflow: false,
+      workflow_stages: []
     });
     if (error) return alert(`Error adding unit: ${error.message}`);
     setNewUnitName('');
@@ -283,6 +436,11 @@ export default function PropertiesQcModal({
     setEditUnitTemplateTitle(
       (matched?.name || matched?.title || unit.default_template_title || 'Clean QC').trim()
     );
+    const matchedCi = savedTemplates.find(t => String(t.id) === String(unit.checkin_template_id));
+    setEditUnitCheckinTemplateTitle(
+      (matchedCi?.name || matchedCi?.title || unit.checkin_template_title || '').trim()
+    );
+    setEditUnitCheckinOffset(Number(unit.checkin_offset_minutes ?? 60));
   };
 
   const handleSaveEditUnit = async (unit) => {
@@ -296,6 +454,7 @@ export default function PropertiesQcModal({
     }
 
     const matchedTpl = findTemplateByLabel(editUnitTemplateTitle);
+    const matchedCheckinTpl = findTemplateByLabel(editUnitCheckinTemplateTitle);
 
     const { error } = await supabase
       .from('property_units')
@@ -306,7 +465,10 @@ export default function PropertiesQcModal({
         ical_url: editUnitIcal.trim(),
         default_template_id: matchedTpl ? String(matchedTpl.id) : null,
         default_template_title: (matchedTpl?.name || matchedTpl?.title || editUnitTemplateTitle || 'Clean QC').trim(),
-        default_company: matchedTpl?.company || unit.default_company || 'Casovera'
+        default_company: matchedTpl?.company || unit.default_company || 'Casovera',
+        checkin_template_id: matchedCheckinTpl ? String(matchedCheckinTpl.id) : null,
+        checkin_template_title: matchedCheckinTpl ? (matchedCheckinTpl.name || matchedCheckinTpl.title).trim() : null,
+        checkin_offset_minutes: Number(editUnitCheckinOffset ?? 60)
       })
       .eq('id', unit.id);
 
@@ -341,7 +503,6 @@ export default function PropertiesQcModal({
       if (upErr) throw upErr;
       const { data } = supabase.storage.from('task-proofs').getPublicUrl(fileName);
 
-      // Clean up unsaved replacement photo if user uploaded multiple times before saving
       if (ruleRefImageUrl && ruleRefImageUrl !== originalRuleRefImageUrl) {
         await deleteStorageUrls([ruleRefImageUrl]);
       }
@@ -447,7 +608,7 @@ export default function PropertiesQcModal({
         <div className="flex justify-between items-center border-b border-gray-300 pb-3">
           <div>
             <h2 className="text-xl font-serif font-bold text-gray-900">🏨 Properties, Units & AI QC Standards</h2>
-            <p className="text-xs text-gray-500">Manage parent properties, multi-tag room blueprints, iCal links, and Golden Reference Photos.</p>
+            <p className="text-xs text-gray-500">Manage parent properties, master or per-room turnover workflows, check-in prep lead times & AI QC rules.</p>
           </div>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-700 font-bold text-lg">✕</button>
         </div>
@@ -460,7 +621,7 @@ export default function PropertiesQcModal({
               qcTab === 'properties' ? 'bg-[#333333] text-white border-black' : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
             }`}
           >
-            🏢 Properties, Units & iCal ({propertyUnits.length})
+            🏢 Properties, Units & Workflows ({propertyUnits.length})
           </button>
           <button
             type="button"
@@ -649,9 +810,9 @@ export default function PropertiesQcModal({
             {/* ICAL SYNC BAR */}
             <div className="bg-purple-50 border border-purple-300 rounded-lg p-3 flex items-center justify-between gap-2 flex-wrap text-xs">
               <div>
-                <span className="font-bold text-purple-950 block">📅 Automated iCal Checkout Sync</span>
+                <span className="font-bold text-purple-950 block">📅 Automated iCal Sync (Check-Outs & Check-Ins)</span>
                 <span className="text-[11px] text-purple-800">
-                  Generates template tasks assigned to each property's Turnover Clean Manager within 60 days (ignores Blocked Off stays).
+                  Syncs checkout turnovers and optional pre-arrival check-in prep tasks within 60 days.
                 </span>
               </div>
               <button
@@ -667,7 +828,7 @@ export default function PropertiesQcModal({
             {/* ADD PARENT PROPERTY */}
             <div className="bg-white p-4 rounded-lg border border-gray-200 flex flex-col gap-2 text-xs">
               <span className="font-bold uppercase tracking-wider text-gray-700">+ Add Parent Property (Hotel / Office / Client)</span>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                 <input
                   type="text"
                   value={newPropName}
@@ -679,7 +840,7 @@ export default function PropertiesQcModal({
                   type="text"
                   value={newPropNotes}
                   onChange={(e) => setNewPropNotes(e.target.value)}
-                  placeholder="Location / Notes (optional)"
+                  placeholder="Notes (optional)"
                   className="p-2 border border-gray-300 rounded bg-white"
                 />
                 <select
@@ -688,11 +849,21 @@ export default function PropertiesQcModal({
                   required
                   className="p-2 border border-purple-300 rounded bg-purple-50/40 font-bold text-purple-950"
                 >
-                  <option value="" disabled>Select Clean Manager (Required)...</option>
+                  <option value="" disabled>Select Clean Manager...</option>
                   {teamMembers.map(m => (
-                    <option key={m.id} value={m.name}>Manager: {m.name}</option>
+                    <option key={m.id} value={m.name}>Mgr: {m.name}</option>
                   ))}
                 </select>
+                <div className="flex items-center gap-1.5 bg-gray-50 border border-gray-300 rounded px-2">
+                  <span className="text-[10px] font-bold text-gray-600 shrink-0">🕒 Check-In:</span>
+                  <input
+                    type="time"
+                    value={newPropCheckinTime}
+                    onChange={(e) => setNewPropCheckinTime(e.target.value)}
+                    title="Standard Guest Check-In Time (used for Check-In Prep lead time & 30-min QC cutoff)"
+                    className="w-full p-1 text-xs font-bold bg-transparent focus:outline-none"
+                  />
+                </div>
               </div>
               <div className="flex justify-end">
                 <button
@@ -705,10 +876,10 @@ export default function PropertiesQcModal({
               </div>
             </div>
 
-            {/* ADD CHILD UNIT / ROOM WITH ICAL & SWAPPABLE TEMPLATE */}
+            {/* ADD CHILD UNIT / ROOM WITH DUAL CHECK-OUT & CHECK-IN TEMPLATES */}
             <div className="bg-white p-4 rounded-lg border border-gray-200 flex flex-col gap-2.5 text-xs">
               <span className="font-bold uppercase tracking-wider text-gray-700">+ Add Child Unit / Room</span>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <select
                   value={selectedPropForUnit}
                   onChange={(e) => setSelectedPropForUnit(e.target.value)}
@@ -725,18 +896,53 @@ export default function PropertiesQcModal({
                   placeholder="Unit Name (e.g., Craftsman S1 - Mesquite Suite)"
                   className="p-2 border border-gray-300 rounded bg-white font-bold"
                 />
-
-                <select
-                  value={newUnitTemplateTitle}
-                  onChange={(e) => setNewUnitTemplateTitle(e.target.value)}
-                  title="Task Template to auto-create on checkout"
-                  className="p-2 border border-purple-300 rounded bg-purple-50/40 font-bold text-purple-950"
-                >
-                  {templateChoices.map(title => (
-                    <option key={title} value={title}>Template: {title}</option>
-                  ))}
-                </select>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] font-bold text-purple-900 uppercase">Check-Out Trigger (Fallback if no Timeline):</span>
+                  <select
+                    value={newUnitTemplateTitle}
+                    onChange={(e) => setNewUnitTemplateTitle(e.target.value)}
+                    className="p-2 border border-purple-300 rounded bg-purple-50/40 font-bold text-purple-950"
+                  >
+                    {templateChoices.map(title => (
+                      <option key={title} value={title}>Check-Out: {title}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-col gap-1">
+                  <span className="text-[10px] font-bold text-teal-900 uppercase">Check-In Trigger (Optional Pre-Arrival Prep):</span>
+                  <select
+                    value={newUnitCheckinTemplateTitle}
+                    onChange={(e) => setNewUnitCheckinTemplateTitle(e.target.value)}
+                    className="p-2 border border-teal-300 rounded bg-teal-50/40 font-bold text-teal-950"
+                  >
+                    <option value="">Check-In: None</option>
+                    {templateChoices.map(title => (
+                      <option key={title} value={title}>Check-In: {title}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {newUnitCheckinTemplateTitle && (
+                <div className="bg-teal-50/70 border border-teal-200 rounded p-2 flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[10px] font-bold text-teal-950 uppercase">
+                    ⏱️ Check-In Prep Start Window (Relative to Property Check-In Time):
+                  </span>
+                  <select
+                    value={newUnitCheckinOffset}
+                    onChange={(e) => setNewUnitCheckinOffset(Number(e.target.value))}
+                    className="p-1.5 border border-teal-300 rounded bg-white font-bold text-teal-950 text-xs"
+                  >
+                    {CHECKIN_LEAD_TIME_OPTIONS.map(opt => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {/* MULTI-TAG BLUEPRINT PICKER */}
               <div className="bg-blue-50/50 p-2.5 rounded border border-blue-200 flex flex-col gap-2">
@@ -812,12 +1018,13 @@ export default function PropertiesQcModal({
               </div>
             </div>
 
-            {/* GROUPED PROPERTIES & UNITS LIST */}
+            {/* GROUPED PROPERTIES, MASTER/ROOM WORKFLOW TIMELINES & UNITS LIST */}
             <div className="flex flex-col gap-3">
               {properties.map(prop => {
                 const childUnits = propertyUnits.filter(u => u.property_id === prop.id || u.property_name === prop.name);
                 const isEditingThisProp = editingPropId === prop.id;
                 const hasManager = Boolean((prop.turnover_manager || '').trim());
+                const stages = Array.isArray(prop.workflow_stages) ? prop.workflow_stages : [];
 
                 return (
                   <div key={prop.id} className="bg-white p-3.5 rounded-lg border border-gray-200 text-xs shadow-2xs">
@@ -828,14 +1035,14 @@ export default function PropertiesQcModal({
                           value={editPropName}
                           onChange={(e) => setEditPropName(e.target.value)}
                           placeholder="Property Name"
-                          className="flex-1 min-w-[140px] p-1.5 border border-blue-300 rounded bg-blue-50/40 font-bold"
+                          className="flex-1 min-w-[130px] p-1.5 border border-blue-300 rounded bg-blue-50/40 font-bold"
                         />
                         <input
                           type="text"
                           value={editPropNotes}
                           onChange={(e) => setEditPropNotes(e.target.value)}
                           placeholder="Location / Notes"
-                          className="flex-1 min-w-[140px] p-1.5 border border-gray-300 rounded bg-white"
+                          className="flex-1 min-w-[120px] p-1.5 border border-gray-300 rounded bg-white"
                         />
                         <select
                           value={editPropManager}
@@ -847,6 +1054,15 @@ export default function PropertiesQcModal({
                             <option key={m.id} value={m.name}>{m.name}</option>
                           ))}
                         </select>
+                        <div className="flex items-center gap-1 bg-gray-50 border border-gray-300 rounded px-2 py-1">
+                          <span className="text-[10px] font-bold text-gray-600">Check-In:</span>
+                          <input
+                            type="time"
+                            value={editPropCheckinTime}
+                            onChange={(e) => setEditPropCheckinTime(e.target.value)}
+                            className="text-xs font-bold bg-transparent"
+                          />
+                        </div>
                         <button
                           type="button"
                           onClick={() => handleSaveEditProperty(prop)}
@@ -863,10 +1079,13 @@ export default function PropertiesQcModal({
                         </button>
                       </div>
                     ) : (
-                      <div className="flex justify-between items-center border-b border-gray-100 pb-2 mb-2">
-                        <div>
+                      <div className="flex justify-between items-center border-b border-gray-100 pb-2 mb-2 flex-wrap gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-bold text-sm text-gray-900">🏢 {prop.name}</span>
-                          {prop.notes && <span className="text-gray-400 ml-2">({prop.notes})</span>}
+                          {prop.notes && <span className="text-gray-400">({prop.notes})</span>}
+                          <span className="bg-gray-100 text-gray-700 border border-gray-300 px-2 py-0.5 rounded text-[10px] font-bold">
+                            🕒 Standard Check-In: {prop.default_checkin_time || '15:00'}
+                          </span>
                         </div>
                         <div className="flex items-center gap-3">
                           <button
@@ -888,14 +1107,14 @@ export default function PropertiesQcModal({
                     )}
 
                     {/* REQUIRED TURNOVER CLEAN MANAGER SELECTOR */}
-                    <div className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border mb-2 flex-wrap ${
+                    <div className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border mb-2.5 flex-wrap ${
                       hasManager ? 'bg-purple-50/60 border-purple-200' : 'bg-red-50 border-red-300'
                     }`}>
                       <span className={`text-[10px] font-bold uppercase tracking-wider shrink-0 ${
                         hasManager ? 'text-purple-950' : 'text-red-800'
                       }`}>
                         {hasManager
-                          ? '🔔 Turnover Clean Manager (Auto-Assigned):'
+                          ? '🔔 Turnover Clean Manager (Stage 1 Auto-Assigned):'
                           : '⚠️ Required: Select Turnover Clean Manager:'}
                       </span>
                       <select
@@ -923,18 +1142,126 @@ export default function PropertiesQcModal({
                       </select>
                     </div>
 
+                    {/* PROPERTY MASTER TURNOVER WORKFLOW TIMELINE */}
+                    <div className="bg-amber-50/60 border border-amber-300 rounded-lg p-2.5 mb-3 flex flex-col gap-2">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <div>
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-amber-950 block">
+                            ⛓️ Master Property Workflow Timeline (Applies to all rooms unless overridden below)
+                          </span>
+                          <span className="text-[10px] text-amber-800">
+                            Stage 1 starts at checkout ({prop.turnover_manager || 'Manager'}). Stage 2+ assigns to each template's employee and halts if within 30 mins of same-day check-in ({prop.default_checkin_time || '15:00'}).
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={stageSelectByProp[prop.id] || templateChoices[0]}
+                            onChange={(e) => setStageSelectByProp(prev => ({ ...prev, [prop.id]: e.target.value }))}
+                            className="p-1 text-xs font-bold border border-amber-300 rounded bg-white"
+                          >
+                            {templateChoices.map(title => (
+                              <option key={title} value={title}>{title}</option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => handleAddPropertyStage(prop)}
+                            className="bg-amber-800 hover:bg-amber-900 text-white px-2.5 py-1 rounded text-[11px] font-bold shrink-0"
+                          >
+                            + Add Stage
+                          </button>
+                        </div>
+                      </div>
+
+                      {stages.length === 0 ? (
+                        <p className="text-[11px] text-amber-900/70 italic">
+                          No master workflow configured (rooms use their individual workflow or Check-Out Template).
+                        </p>
+                      ) : (
+                        <div className="flex flex-col gap-1.5 pt-1">
+                          {stages.map((st, idx) => {
+                            const tplObj = findTemplateByLabel(st.templateTitle);
+                            const tplAssignees = Array.isArray(tplObj?.assignees) && tplObj.assignees.length > 0
+                              ? tplObj.assignees.join(', ')
+                              : (prop.turnover_manager || 'Clean Manager');
+
+                            return (
+                              <div key={st.id || idx} className="bg-white border border-amber-200 rounded px-2.5 py-1.5 flex items-center justify-between gap-2 flex-wrap">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="bg-amber-900 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">
+                                    Stage {idx + 1}
+                                  </span>
+                                  <span className="font-bold text-gray-900">{st.templateTitle}</span>
+                                  <span className="text-[10px] text-gray-500">
+                                    → {idx === 0 ? `${prop.turnover_manager || 'Manager'} (Checkout)` : tplAssignees}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center gap-2.5">
+                                  {idx > 0 && (
+                                    <label className="flex items-center gap-1 text-[10px] font-bold text-red-900 bg-red-50 border border-red-200 px-2 py-0.5 rounded cursor-pointer" title="Stop pipeline & DM Manager if completed within 30 mins of same-day check-in">
+                                      <input
+                                        type="checkbox"
+                                        checked={Boolean(st.requiresRoomAccess)}
+                                        onChange={() => handleToggleStageRoomAccess(prop, idx)}
+                                        className="accent-red-600"
+                                      />
+                                      <span>🚪 Room Access (30m Cutoff)</span>
+                                    </label>
+                                  )}
+
+                                  <div className="flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      onClick={() => handleMovePropertyStage(prop, idx, -1)}
+                                      className="px-1.5 py-0.5 bg-gray-100 hover:bg-gray-200 rounded text-[10px] font-bold disabled:opacity-30"
+                                      title="Move Stage Up"
+                                    >
+                                      ↑
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === stages.length - 1}
+                                      onClick={() => handleMovePropertyStage(prop, idx, 1)}
+                                      className="px-1.5 py-0.5 bg-gray-100 hover:bg-gray-200 rounded text-[10px] font-bold disabled:opacity-30"
+                                      title="Move Stage Down"
+                                    >
+                                      ↓
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemovePropertyStage(prop, idx)}
+                                      className="text-red-500 hover:text-red-700 font-bold px-1"
+                                      title="Remove Stage"
+                                    >
+                                      ✕
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
                     {childUnits.length === 0 ? (
                       <p className="text-gray-400 italic">No units added under {prop.name} yet.</p>
                     ) : (
-                      <div className="flex flex-col gap-1.5">
+                      <div className="flex flex-col gap-2">
                         {childUnits.map(u => {
                           const isEditingThisUnit = editingUnitId === u.id;
                           const unitTags = getUnitBlueprints(u);
+                          const unitStages = Array.isArray(u.workflow_stages) ? u.workflow_stages : [];
+                          const isCustomWf = Boolean(u.use_custom_workflow);
+                          const isWfExpanded = expandedUnitWorkflowId === u.id;
 
                           if (isEditingThisUnit) {
                             return (
                               <div key={u.id} className="flex flex-col gap-2 bg-blue-50/50 p-2.5 rounded border border-blue-300">
-                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                   <input
                                     type="text"
                                     value={editUnitName}
@@ -942,15 +1269,6 @@ export default function PropertiesQcModal({
                                     placeholder="Unit / Room Name"
                                     className="p-1.5 border border-gray-300 rounded bg-white font-bold"
                                   />
-                                  <select
-                                    value={editUnitTemplateTitle}
-                                    onChange={(e) => setEditUnitTemplateTitle(e.target.value)}
-                                    className="p-1.5 border border-purple-300 rounded bg-white font-bold text-purple-950"
-                                  >
-                                    {templateChoices.map(title => (
-                                      <option key={title} value={title}>Template: {title}</option>
-                                    ))}
-                                  </select>
                                   <input
                                     type="url"
                                     value={editUnitIcal}
@@ -959,6 +1277,46 @@ export default function PropertiesQcModal({
                                     className="p-1.5 border border-gray-300 rounded bg-white"
                                   />
                                 </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  <select
+                                    value={editUnitTemplateTitle}
+                                    onChange={(e) => setEditUnitTemplateTitle(e.target.value)}
+                                    className="p-1.5 border border-purple-300 rounded bg-white font-bold text-purple-950"
+                                  >
+                                    {templateChoices.map(title => (
+                                      <option key={title} value={title}>Check-Out: {title}</option>
+                                    ))}
+                                  </select>
+
+                                  <select
+                                    value={editUnitCheckinTemplateTitle}
+                                    onChange={(e) => setEditUnitCheckinTemplateTitle(e.target.value)}
+                                    className="p-1.5 border border-teal-300 rounded bg-white font-bold text-teal-950"
+                                  >
+                                    <option value="">Check-In: None</option>
+                                    {templateChoices.map(title => (
+                                      <option key={title} value={title}>Check-In: {title}</option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                {editUnitCheckinTemplateTitle && (
+                                  <div className="bg-teal-50 border border-teal-200 rounded p-2 flex items-center justify-between gap-2 flex-wrap">
+                                    <span className="text-[10px] font-bold text-teal-950 uppercase">
+                                      ⏱️ Check-In Prep Lead Time (Before {prop.default_checkin_time || '15:00'}):
+                                    </span>
+                                    <select
+                                      value={editUnitCheckinOffset}
+                                      onChange={(e) => setEditUnitCheckinOffset(Number(e.target.value))}
+                                      className="p-1 border border-teal-300 rounded bg-white font-bold text-teal-950 text-xs"
+                                    >
+                                      {CHECKIN_LEAD_TIME_OPTIONS.map(opt => (
+                                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                )}
 
                                 <div className="bg-white p-2 rounded border border-blue-200 flex flex-col gap-1.5">
                                   <div className="flex flex-wrap gap-1">
@@ -1019,47 +1377,177 @@ export default function PropertiesQcModal({
                             );
                           }
 
+                          const activeOutLabel = isCustomWf
+                            ? (unitStages.length > 0 ? `${unitStages[0].templateTitle} (Custom ${unitStages.length}-Stage)` : 'Custom Workflow (Empty)')
+                            : (stages.length > 0 ? `${stages[0].templateTitle} (Master ${stages.length}-Stage)` : (u.default_template_title || 'Clean QC'));
+
                           return (
-                            <div key={u.id} className="flex justify-between items-center bg-gray-50 px-2.5 py-1.5 rounded border border-gray-200 gap-2">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="font-bold text-gray-800 mr-1">🚪 {u.unit_name}</span>
-                                {unitTags.map(tag => (
-                                  <span key={tag} className="bg-blue-100 text-blue-900 px-1.5 py-0.5 rounded text-[10px] font-bold">
-                                    {tag}
-                                  </span>
-                                ))}
-                                {u.ical_url && (
-                                  <span className="bg-purple-100 text-purple-900 px-1.5 py-0.5 rounded text-[10px] font-bold">
-                                    📅 iCal ({u.default_template_title || 'Clean QC'})
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-3 shrink-0">
-                                {u.ical_url && (
+                            <div key={u.id} className="bg-gray-50 px-2.5 py-2 rounded border border-gray-200 flex flex-col gap-2">
+                              <div className="flex justify-between items-center gap-2 flex-wrap">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-bold text-gray-800 mr-1">🚪 {u.unit_name}</span>
+                                  {unitTags.map(tag => (
+                                    <span key={tag} className="bg-blue-100 text-blue-900 px-1.5 py-0.5 rounded text-[10px] font-bold">
+                                      {tag}
+                                    </span>
+                                  ))}
+                                  {u.ical_url && (
+                                    <span className="bg-purple-100 text-purple-900 px-1.5 py-0.5 rounded text-[10px] font-bold">
+                                      📅 Out: {activeOutLabel}
+                                    </span>
+                                  )}
+                                  {u.ical_url && u.checkin_template_title && (
+                                    <span className="bg-teal-100 text-teal-900 px-1.5 py-0.5 rounded text-[10px] font-bold">
+                                      🛎️ In: {u.checkin_template_title} ({formatOffsetBadge(u.checkin_offset_minutes ?? 60)})
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2.5 shrink-0">
                                   <button
                                     type="button"
-                                    disabled={isSyncingIcal}
-                                    onClick={() => handleTriggerIcalSync(u.id)}
-                                    className="text-purple-700 font-bold hover:underline"
+                                    onClick={() => setExpandedUnitWorkflowId(isWfExpanded ? null : u.id)}
+                                    className={`font-bold px-2 py-0.5 rounded border text-[10px] transition ${
+                                      isCustomWf
+                                        ? 'bg-amber-100 text-amber-950 border-amber-300'
+                                        : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-100'
+                                    }`}
                                   >
-                                    Sync
+                                    ⛓️ {isCustomWf ? `Custom Timeline (${unitStages.length})` : 'Master Timeline'} {isWfExpanded ? '▲' : '▼'}
                                   </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => handleStartEditUnit(u)}
-                                  className="text-blue-600 font-bold hover:underline"
-                                >
-                                  Edit
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteUnit(u)}
-                                  className="text-red-500 font-bold hover:underline"
-                                >
-                                  Remove
-                                </button>
+                                  {u.ical_url && (
+                                    <button
+                                      type="button"
+                                      disabled={isSyncingIcal}
+                                      onClick={() => handleTriggerIcalSync(u.id)}
+                                      className="text-purple-700 font-bold hover:underline"
+                                    >
+                                      Sync
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartEditUnit(u)}
+                                    className="text-blue-600 font-bold hover:underline"
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteUnit(u)}
+                                    className="text-red-500 font-bold hover:underline"
+                                  >
+                                    Remove
+                                  </button>
+                                </div>
                               </div>
+
+                              {/* PER-ROOM WORKFLOW TIMELINE OVERRIDE DRAWER */}
+                              {isWfExpanded && (
+                                <div className="bg-white border border-amber-200 rounded p-2.5 flex flex-col gap-2">
+                                  <div className="flex items-center justify-between flex-wrap gap-2">
+                                    <label className="flex items-center gap-2 text-xs font-bold text-gray-800 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={isCustomWf}
+                                        onChange={() => handleToggleUnitCustomWorkflow(u, prop)}
+                                        className="accent-amber-700 w-3.5 h-3.5"
+                                      />
+                                      <span>Override Property Master Timeline with an Individual Room Timeline</span>
+                                    </label>
+
+                                    {isCustomWf && (
+                                      <div className="flex items-center gap-1.5">
+                                        <select
+                                          value={stageSelectByUnit[u.id] || templateChoices[0]}
+                                          onChange={(e) => setStageSelectByUnit(prev => ({ ...prev, [u.id]: e.target.value }))}
+                                          className="p-1 text-xs font-bold border border-amber-300 rounded bg-white"
+                                        >
+                                          {templateChoices.map(title => (
+                                            <option key={title} value={title}>{title}</option>
+                                          ))}
+                                        </select>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleAddUnitStage(u)}
+                                          className="bg-amber-800 hover:bg-amber-900 text-white px-2.5 py-1 rounded text-[10px] font-bold"
+                                        >
+                                          + Add Room Stage
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  {!isCustomWf ? (
+                                    <p className="text-[11px] text-gray-500 italic">
+                                      Currently inheriting {prop.name}'s Master Timeline ({stages.length} stage{stages.length === 1 ? '' : 's'}). Check the box above to customize stages specifically for {u.unit_name}.
+                                    </p>
+                                  ) : unitStages.length === 0 ? (
+                                    <p className="text-[11px] text-amber-900/70 italic">
+                                      No stages added for {u.unit_name} yet. Add Stage 1 above to start this room's custom sequence.
+                                    </p>
+                                  ) : (
+                                    <div className="flex flex-col gap-1.5">
+                                      {unitStages.map((st, idx) => {
+                                        const tplObj = findTemplateByLabel(st.templateTitle);
+                                        const tplAssignees = Array.isArray(tplObj?.assignees) && tplObj.assignees.length > 0
+                                          ? tplObj.assignees.join(', ')
+                                          : (prop.turnover_manager || 'Clean Manager');
+
+                                        return (
+                                          <div key={st.id || idx} className="bg-amber-50/50 border border-amber-200 rounded px-2.5 py-1.5 flex items-center justify-between gap-2 flex-wrap">
+                                            <div className="flex items-center gap-2 flex-wrap">
+                                              <span className="bg-amber-900 text-white text-[10px] font-bold px-2 py-0.5 rounded-full">
+                                                Stage {idx + 1}
+                                              </span>
+                                              <span className="font-bold text-gray-900">{st.templateTitle}</span>
+                                              <span className="text-[10px] text-gray-500">
+                                                → {idx === 0 ? `${prop.turnover_manager || 'Manager'} (Checkout)` : tplAssignees}
+                                              </span>
+                                            </div>
+
+                                            <div className="flex items-center gap-2">
+                                              {idx > 0 && (
+                                                <label className="flex items-center gap-1 text-[10px] font-bold text-red-900 bg-red-50 border border-red-200 px-2 py-0.5 rounded cursor-pointer">
+                                                  <input
+                                                    type="checkbox"
+                                                    checked={Boolean(st.requiresRoomAccess)}
+                                                    onChange={() => handleToggleUnitStageRoomAccess(u, idx)}
+                                                    className="accent-red-600"
+                                                  />
+                                                  <span>🚪 Room Access (30m Cutoff)</span>
+                                                </label>
+                                              )}
+                                              <button
+                                                type="button"
+                                                disabled={idx === 0}
+                                                onClick={() => handleMoveUnitStage(u, idx, -1)}
+                                                className="px-1.5 py-0.5 bg-gray-100 hover:bg-gray-200 rounded text-[10px] font-bold disabled:opacity-30"
+                                              >
+                                                ↑
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={idx === unitStages.length - 1}
+                                                onClick={() => handleMoveUnitStage(u, idx, 1)}
+                                                className="px-1.5 py-0.5 bg-gray-100 hover:bg-gray-200 rounded text-[10px] font-bold disabled:opacity-30"
+                                              >
+                                                ↓
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() => handleRemoveUnitStage(u, idx)}
+                                                className="text-red-500 hover:text-red-700 font-bold px-1"
+                                              >
+                                                ✕
+                                              </button>
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           );
                         })}

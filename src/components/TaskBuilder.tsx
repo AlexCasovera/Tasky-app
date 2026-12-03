@@ -99,6 +99,12 @@ export default function TaskBuilder({
       if (tmpl.notify_on_deadline_change !== undefined && typeof setNotifyOnDeadlineChange === 'function') setNotifyOnDeadlineChange(Boolean(tmpl.notify_on_deadline_change));
       if (tmpl.notify_on_task_created !== undefined && typeof setNotifyOnTaskCreated === 'function') setNotifyOnTaskCreated(Boolean(tmpl.notify_on_task_created));
 
+      // Apply template default assignees if saved
+      if (Array.isArray(tmpl.assignees) && typeof handleAddAssignee === 'function' && typeof handleRemoveAssignee === 'function') {
+        (selectedAssignees || []).forEach(a => handleRemoveAssignee(a));
+        tmpl.assignees.forEach(a => handleAddAssignee(a));
+      }
+
       if (Array.isArray(tmpl.active_days) && typeof toggleDay === 'function') {
         const targetDays = tmpl.active_days;
         const currentActive = Array.isArray(activeDays) ? activeDays : [];
@@ -166,6 +172,7 @@ export default function TaskBuilder({
         title: (taskTitle || '').trim(),
         description: taskDesc,
         company: taskCompany,
+        assignees: Array.isArray(selectedAssignees) ? selectedAssignees : [],
         priority: taskPriority,
         type: hasSpecificTime ? 'timed' : 'flexible',
         start_time: hasSpecificTime ? startTime : null,
@@ -193,7 +200,7 @@ export default function TaskBuilder({
 
   const handleSaveAsTemplate = async () => {
     const templateName = window.prompt(
-      'Enter a NEW Template Name (e.g., "Turnover Clean", "Clean QC"):\n\n(Note: Task Title can be left blank if it will be filled in automatically by iCal sync.)',
+      'Enter a NEW Template Name (e.g., "Turnover Clean", "Clean QC", "Room Ready"):\n\n(Note: Task Title can be left blank if it will be filled in automatically by iCal sync.)',
       taskTitle.trim()
     );
     if (!templateName || !templateName.trim()) {
@@ -222,7 +229,7 @@ export default function TaskBuilder({
     const currentLabel = (currentTmpl?.name || currentTmpl?.title || '').trim();
 
     const confirmedName = window.prompt(
-      'Update this existing template in place (preserves all linked property units).\n\nConfirm or edit the Template Name:',
+      'Update this existing template in place (preserves all linked property units & workflow stages).\n\nConfirm or edit the Template Name:',
       currentLabel
     );
     if (!confirmedName || !confirmedName.trim()) return;
@@ -243,10 +250,16 @@ export default function TaskBuilder({
       }
 
       if (cleanName !== currentLabel) {
-        await supabase
-          .from('property_units')
-          .update({ default_template_title: cleanName })
-          .eq('default_template_id', String(selectedTemplateId));
+        await Promise.all([
+          supabase
+            .from('property_units')
+            .update({ default_template_title: cleanName })
+            .eq('default_template_id', String(selectedTemplateId)),
+          supabase
+            .from('property_units')
+            .update({ checkin_template_title: cleanName })
+            .eq('checkin_template_id', String(selectedTemplateId))
+        ]);
       }
 
       await fetchTemplates();
@@ -513,8 +526,6 @@ export default function TaskBuilder({
           <div className="bg-white p-4 rounded border border-gray-200 shadow-sm">
             <h4 className="font-bold text-sm mb-2">Proof of Work & Permissions</h4>
             <div className="flex flex-col gap-2">
-              
-              {/* CHECKLIST ENGINE */}
               <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer border-b pb-2 mb-2 border-gray-100">
                 <input type="checkbox" checked={requireChecklist} onChange={(e) => setRequireChecklist(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Require Checklist Completion (Mandatory items)
               </label>
@@ -539,7 +550,6 @@ export default function TaskBuilder({
                 <input type="checkbox" checked={requiresPhoto} onChange={(e) => setRequiresPhoto(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Require proof of work upload (Mandatory to complete)
               </label>
 
-              {/* PROGRESSIVE AI PHOTO QC TOGGLE */}
               <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
                 <input
                   type="checkbox"
