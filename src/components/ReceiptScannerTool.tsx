@@ -2,7 +2,7 @@
 // @ts-nocheck
 import React, { useState, useEffect, useRef } from 'react';
 import { supabase } from '../supabaseClient';
-import { API_BASE_URL, compressImage } from '../utils';
+import { API_BASE_URL, compressImage, deleteStorageUrls } from '../utils';
 
 export default function ReceiptScannerTool({
   userRole,
@@ -13,17 +13,17 @@ export default function ReceiptScannerTool({
   const [selectedCompany, setSelectedCompany] = useState(() => masterCompanyList[0] || '');
   const [receipts, setReceipts] = useState([]);
   const [filterCompany, setFilterCompany] = useState('ALL');
+  const [filterEmployee, setFilterEmployee] = useState('ALL');
   const [isLoadingLog, setIsLoadingLog] = useState(true);
 
-  // Active Scan & Review State
-  const [imageUrl, setImageUrl] = useState('');
-  const [filename, setFilename] = useState('receipt.jpg');
-  const [totalAmount, setTotalAmount] = useState('');
-  const [vendor, setVendor] = useState('');
-  const [itemNote, setItemNote] = useState('');
-  const [isScanning, setIsScanning] = useState(false);
-  const [isUploadingToSlack, setIsUploadingToSlack] = useState(false);
+  // Optional pre-fill overrides (blank = AI extracts automatically)
+  const [manualTotal, setManualTotal] = useState('');
+  const [manualVendor, setManualVendor] = useState('');
+  const [manualNote, setManualNote] = useState('');
   const [isDragging, setIsDragging] = useState(false);
+
+  // Non-blocking background queue
+  const [queueJobs, setQueueJobs] = useState([]);
   const fileInputRef = useRef(null);
 
   const isAdmin = String(userRole || '').toLowerCase() === 'admin';
@@ -34,6 +34,28 @@ export default function ReceiptScannerTool({
     }
   }, [masterCompanyList]);
 
+  // Prune receipt images older than 60 days while preserving the database log
+  const pruneExpiredReceiptPhotos = async (rows) => {
+    const cutoffMs = Date.now() - 60 * 24 * 60 * 60 * 1000;
+    const expiredWithPhotos = (rows || []).filter(r => {
+      if (!r.image_url) return false;
+      const createdMs = r.created_at ? new Date(r.created_at).getTime() : 0;
+      return createdMs > 0 && createdMs < cutoffMs;
+    });
+
+    if (expiredWithPhotos.length === 0) return;
+
+    const urlsToDelete = expiredWithPhotos.map(r => r.image_url);
+    const idsToClear = expiredWithPhotos.map(r => r.id);
+
+    await deleteStorageUrls(urlsToDelete);
+    await supabase.from('receipts').update({ image_url: '' }).in('id', idsToClear);
+
+    setReceipts(prev =>
+      prev.map(r => (idsToClear.includes(r.id) ? { ...r, image_url: '' } : r))
+    );
+  };
+
   const fetchReceipts = async () => {
     setIsLoadingLog(true);
     try {
@@ -41,14 +63,17 @@ export default function ReceiptScannerTool({
         .from('receipts')
         .select('*')
         .order('created_at', { ascending: false })
-        .limit(100);
+        .limit(200);
 
       if (!isAdmin && currentUserName) {
         query = query.eq('uploaded_by', currentUserName);
       }
 
       const { data, error } = await query;
-      if (!error && data) setReceipts(data);
+      if (!error && data) {
+        setReceipts(data);
+        pruneExpiredReceiptPhotos(data).catch(() => {});
+      }
     } finally {
       setIsLoadingLog(false);
     }
@@ -61,174 +86,153 @@ export default function ReceiptScannerTool({
   const selectedCompObj = (companiesData || []).find(c => c.name === selectedCompany);
   const targetChannelId = (selectedCompObj?.receipts_slack_channel_id || '').trim();
 
-  const formattedCaption = (() => {
-    const cleanTotal = totalAmount.trim().replace(/^\$/, '');
-    const parts = [];
-    if (cleanTotal) parts.push(`$${cleanTotal}`);
-    if (vendor.trim()) parts.push(vendor.trim());
-    if (itemNote.trim()) parts.push(itemNote.trim());
-    return parts.join(' - ');
-  })();
-
-  const handleReceiptFileSelected = async (rawFile) => {
-    if (!rawFile || !rawFile.type.startsWith('image/')) {
+  // Immediately enqueues the receipt and runs compression + AI OCR + Slack upload in the background
+  const handleReceiptFilesQueued = async (fileList) => {
+    const files = Array.from(fileList || []).filter(f => f && f.type.startsWith('image/'));
+    if (files.length === 0) {
       return alert('Please capture or drop an image file of the receipt.');
     }
 
-    setIsScanning(true);
-    setTotalAmount('');
-    setVendor('');
-    setItemNote('');
-
-    try {
-      const compressed = await compressImage(rawFile, 1400, 1400, 0.8);
-      const ext = (compressed.name?.split('.').pop() || 'jpg').toLowerCase();
-      const safeName = `receipt-${Date.now()}.${ext}`;
-      const storagePath = `receipts/${safeName}`;
-
-      const { error: upErr } = await supabase.storage
-        .from('task-proofs')
-        .upload(storagePath, compressed, { contentType: compressed.type || 'image/jpeg' });
-
-      if (upErr) throw new Error(`Photo upload failed: ${upErr.message}`);
-
-      const { data: pub } = supabase.storage.from('task-proofs').getPublicUrl(storagePath);
-      const publicUrl = pub?.publicUrl;
-
-      setImageUrl(publicUrl);
-      setFilename(safeName);
-
-      // Call Gemini to extract Total, Store, and Item Note
-      const payload = JSON.stringify({ mode: 'scan', imageUrl: publicUrl });
-      let res;
-      try {
-        res = await fetch(`${API_BASE_URL}/api/receipt-scanner`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload
-        });
-        if (res.status === 404) throw new Error('Primary 404');
-      } catch {
-        res = await fetch('/api/receipt-scanner', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload
-        });
-      }
-
-      const rawText = await res.text();
-      let data;
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        throw new Error(`Server returned HTTP ${res.status}`);
-      }
-
-      if (!res.ok) throw new Error(data.error || 'Receipt scan failed.');
-
-      setTotalAmount(data.total || '');
-      setVendor(data.vendor || '');
-      setItemNote(data.itemNote || '');
-    } catch (err) {
-      alert(`Receipt Scan Error: ${err.message}`);
-    } finally {
-      setIsScanning(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  };
-
-  const handleSendToSlack = async () => {
-    if (!selectedCompany) return alert('Please select a company.');
+    if (!selectedCompany) return alert('Please select a company first.');
     if (!targetChannelId) {
       return alert(
         `No Receipts Slack Channel ID is configured for "${selectedCompany}".\n\nGo to Settings → Company Management and save the Slack Channel ID for ${selectedCompany} first.`
       );
     }
-    if (!imageUrl) return alert('Please snap or upload a receipt photo first.');
-    if (!totalAmount.trim() || !vendor.trim()) {
-      return alert('Please enter both the Total Cost and Store / Vendor before posting.');
-    }
 
-    setIsUploadingToSlack(true);
-    try {
-      const payload = JSON.stringify({
-        mode: 'upload',
-        channelId: targetChannelId,
-        caption: formattedCaption,
-        imageUrl,
-        filename
-      });
+    // Snapshot optional manual fields and immediately clear form for next receipt
+    const snapCompany = selectedCompany;
+    const snapChannelId = targetChannelId;
+    const snapTotal = manualTotal.trim();
+    const snapVendor = manualVendor.trim();
+    const snapNote = manualNote.trim();
+    const snapUser = currentUserName || 'Team Member';
 
-      let res;
-      try {
-        res = await fetch(`${API_BASE_URL}/api/receipt-scanner`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload
-        });
-        if (res.status === 404) throw new Error('Primary 404');
-      } catch {
-        res = await fetch('/api/receipt-scanner', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload
-        });
-      }
+    setManualTotal('');
+    setManualVendor('');
+    setManualNote('');
+    if (fileInputRef.current) fileInputRef.current.value = '';
 
-      const rawText = await res.text();
-      let data;
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        throw new Error(`Server returned HTTP ${res.status}`);
-      }
+    for (const rawFile of files) {
+      const jobId = `job-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      setQueueJobs(prev => [
+        { id: jobId, company: snapCompany, status: 'processing', label: 'Compressing & posting to Slack in background...' },
+        ...prev
+      ]);
 
-      if (!res.ok) throw new Error(data.error || 'Slack upload failed.');
+      // Fire-and-forget async worker so UI stays 100% responsive
+      (async () => {
+        try {
+          const compressed = await compressImage(rawFile, 1280, 1280, 0.72);
+          const ext = (compressed.name?.split('.').pop() || 'jpg').toLowerCase();
+          const safeName = `receipt-${Date.now()}-${Math.random().toString(36).substring(2, 5)}.${ext}`;
+          const storagePath = `receipts/${safeName}`;
 
-      const newRecord = {
-        id: `rcpt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        company: selectedCompany,
-        total_amount: totalAmount.trim().replace(/^\$/, ''),
-        vendor: vendor.trim(),
-        item_note: itemNote.trim(),
-        image_url: imageUrl,
-        uploaded_by: currentUserName || 'Team Member',
-        slack_channel_id: targetChannelId
-      };
+          const { error: upErr } = await supabase.storage
+            .from('task-proofs')
+            .upload(storagePath, compressed, { contentType: compressed.type || 'image/jpeg' });
 
-      await supabase.from('receipts').insert(newRecord);
+          if (upErr) throw new Error(`Storage upload failed: ${upErr.message}`);
 
-      setReceipts(prev => [{ ...newRecord, created_at: new Date().toISOString() }, ...prev]);
-      setImageUrl('');
-      setTotalAmount('');
-      setVendor('');
-      setItemNote('');
-      alert(`✓ Receipt posted to ${selectedCompany}'s Slack channel!\n\n${formattedCaption}`);
-    } catch (err) {
-      alert(`Upload Error: ${err.message}`);
-    } finally {
-      setIsUploadingToSlack(false);
+          const { data: pub } = supabase.storage.from('task-proofs').getPublicUrl(storagePath);
+          const publicUrl = pub?.publicUrl;
+
+          const bodyStr = JSON.stringify({
+            company: snapCompany,
+            channelId: snapChannelId,
+            imageUrl: publicUrl,
+            filename: safeName,
+            uploadedBy: snapUser,
+            manualTotal: snapTotal,
+            manualVendor: snapVendor,
+            manualNote: snapNote
+          });
+
+          let res;
+          try {
+            res = await fetch(`${API_BASE_URL}/api/receipt-scanner`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: bodyStr
+            });
+            if (res.status === 404) throw new Error('Primary 404');
+          } catch {
+            res = await fetch('/api/receipt-scanner', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: bodyStr
+            });
+          }
+
+          const rawText = await res.text();
+          let data;
+          try {
+            data = JSON.parse(rawText);
+          } catch {
+            throw new Error(`Server returned HTTP ${res.status}`);
+          }
+
+          if (!res.ok) throw new Error(data.error || 'Receipt background upload failed.');
+
+          if (data.receipt) {
+            setReceipts(prev => [data.receipt, ...prev]);
+          }
+
+          setQueueJobs(prev =>
+            prev.map(j =>
+              j.id === jobId
+                ? { ...j, status: 'done', label: `✓ Posted: ${data.caption}` }
+                : j
+            )
+          );
+
+          // Auto-dismiss success toast after 6 seconds
+          setTimeout(() => {
+            setQueueJobs(prev => prev.filter(j => j.id !== jobId));
+          }, 6000);
+        } catch (err) {
+          setQueueJobs(prev =>
+            prev.map(j =>
+              j.id === jobId
+                ? { ...j, status: 'error', label: `⚠️ Failed (${snapCompany}): ${err.message}` }
+                : j
+            )
+          );
+        }
+      })();
     }
   };
 
-  const handleExportCsv = () => {
-    const rows = filteredReceipts;
-    if (rows.length === 0) return alert('No receipts to export.');
+  const distinctUploaders = [...new Set(receipts.map(r => r.uploaded_by).filter(Boolean))];
 
-    const header = ['Date', 'Company', 'Total', 'Store/Vendor', 'Item/Note', 'Uploaded By', 'Photo URL'];
+  const filteredReceipts = receipts.filter(r => {
+    const compMatch = filterCompany === 'ALL' || r.company === filterCompany;
+    const empMatch = filterEmployee === 'ALL' || r.uploaded_by === filterEmployee;
+    return compMatch && empMatch;
+  });
+
+  const filteredTotalSpend = filteredReceipts.reduce((sum, r) => {
+    const val = parseFloat(String(r.total_amount || '0').replace(/[^0-9.]/g, ''));
+    return sum + (isNaN(val) ? 0 : val);
+  }, 0);
+
+  const handleExportCsv = () => {
+    if (filteredReceipts.length === 0) return alert('No receipts to export.');
+
+    const header = ['Date', 'Company', 'Employee', 'Total', 'Store/Vendor', 'Item/Note', 'Photo URL'];
     const csvLines = [
       header.join(','),
-      ...rows.map(r => {
+      ...filteredReceipts.map(r => {
         const dt = r.created_at ? new Date(r.created_at).toLocaleDateString('en-US') : '';
         const esc = (v) => `"${String(v || '').replace(/"/g, '""')}"`;
         return [
           esc(dt),
           esc(r.company),
+          esc(r.uploaded_by),
           esc(r.total_amount),
           esc(r.vendor),
           esc(r.item_note),
-          esc(r.uploaded_by),
-          esc(r.image_url)
+          esc(r.image_url || 'Archived (>60d)')
         ].join(',');
       })
     ];
@@ -242,19 +246,16 @@ export default function ReceiptScannerTool({
     URL.revokeObjectURL(url);
   };
 
-  const filteredReceipts =
-    filterCompany === 'ALL' ? receipts : receipts.filter(r => r.company === filterCompany);
-
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      {/* LEFT COLUMN: CAPTURE & REVIEW CARD */}
+      {/* LEFT COLUMN: INSTANT CAPTURE & BACKGROUND QUEUE */}
       <div className="lg:col-span-5 bg-white p-5 rounded-lg border border-gray-200 shadow-xs flex flex-col gap-4">
         <div className="border-b border-gray-100 pb-2.5">
           <h3 className="font-bold text-sm text-gray-900 flex items-center gap-1.5">
-            <span>🧾</span> Snap & Post Receipt to Slack
+            <span>🧾</span> Instant Receipt-to-Slack Uploader
           </h3>
           <p className="text-[11px] text-gray-500 mt-0.5">
-            Select the company, snap a receipt photo, verify Gemini's readout, and post straight to that company's Slack channel.
+            Pick a company and snap/drop your receipt. Gemini reads it and posts to Slack in the background with your name attached—and pings you if anything fails.
           </p>
         </div>
 
@@ -285,123 +286,127 @@ export default function ReceiptScannerTool({
           </select>
         </div>
 
-        {/* PHOTO DROPZONE / CAMERA CAPTURE */}
+        {/* 1-TAP CAMERA / DROPZONE (IMMEDIATELY DISPATCHES TO BACKGROUND) */}
         <div
           onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
           onDragLeave={() => setIsDragging(false)}
           onDrop={(e) => {
             e.preventDefault();
             setIsDragging(false);
-            if (e.dataTransfer.files?.[0]) handleReceiptFileSelected(e.dataTransfer.files[0]);
+            if (e.dataTransfer.files?.length) handleReceiptFilesQueued(e.dataTransfer.files);
           }}
-          onClick={() => !isScanning && fileInputRef.current?.click()}
-          className={`p-4 rounded-lg border-2 border-dashed cursor-pointer transition text-center flex flex-col items-center gap-2 ${
+          onClick={() => fileInputRef.current?.click()}
+          className={`p-5 rounded-lg border-2 border-dashed cursor-pointer transition text-center flex flex-col items-center gap-1.5 ${
             isDragging
               ? 'border-blue-500 bg-blue-50'
-              : imageUrl
-              ? 'border-emerald-300 bg-emerald-50/40'
-              : 'border-gray-300 bg-gray-50 hover:border-gray-400'
+              : 'border-[#5B7049]/50 bg-[#F4F3ED]/60 hover:bg-[#F4F3ED]'
           }`}
         >
           <input
             ref={fileInputRef}
             type="file"
             accept="image/*"
+            multiple
             capture="environment"
             className="hidden"
             onChange={(e) => {
-              if (e.target.files?.[0]) handleReceiptFileSelected(e.target.files[0]);
+              if (e.target.files?.length) handleReceiptFilesQueued(e.target.files);
             }}
           />
 
-          {isScanning ? (
-            <div className="py-4 flex flex-col items-center gap-2">
-              <span className="text-2xl animate-pulse">✨</span>
-              <span className="text-xs font-bold text-blue-900">Gemini is reading the receipt...</span>
-            </div>
-          ) : imageUrl ? (
-            <div className="flex flex-col items-center gap-2 w-full">
-              <img
-                src={imageUrl}
-                alt="Scanned Receipt"
-                className="max-h-48 rounded border border-gray-300 object-contain shadow-xs"
-              />
-              <span className="text-[11px] font-bold text-emerald-800">
-                ✓ Photo attached (Click or drop to replace)
-              </span>
-            </div>
-          ) : (
-            <div className="py-3 flex flex-col items-center gap-1">
-              <span className="text-2xl">📸</span>
-              <span className="text-xs font-bold text-gray-800">Tap to Take Photo or Drop Receipt Here</span>
-              <span className="text-[10px] text-gray-500">Auto-compressed & scanned by Gemini</span>
-            </div>
-          )}
+          <span className="text-3xl">📸</span>
+          <span className="text-xs font-bold text-gray-900">
+            Tap to Snap or Drop Receipt(s)
+          </span>
+          <span className="text-[10px] text-gray-500">
+            Auto-compressed • AI scans & posts to Slack in background • Photos auto-clean after 60 days
+          </span>
         </div>
 
-        {/* EDITABLE EXTRACTED FIELDS */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-          <div>
-            <label className="block text-[10px] font-bold uppercase text-gray-600 mb-1">Total Cost ($)</label>
-            <input
-              type="text"
-              value={totalAmount}
-              onChange={(e) => setTotalAmount(e.target.value)}
-              placeholder="e.g. 15.00"
-              className="w-full p-2 border border-gray-300 rounded bg-white font-bold"
-            />
-          </div>
-          <div>
-            <label className="block text-[10px] font-bold uppercase text-gray-600 mb-1">Store / Vendor</label>
-            <input
-              type="text"
-              value={vendor}
-              onChange={(e) => setVendor(e.target.value)}
-              placeholder="e.g. Ace Hardware"
-              className="w-full p-2 border border-gray-300 rounded bg-white font-bold"
-            />
-          </div>
-          <div className="sm:col-span-2">
-            <label className="block text-[10px] font-bold uppercase text-gray-600 mb-1">
-              Item / Description <span className="font-normal text-gray-400">(Optional)</span>
-            </label>
-            <input
-              type="text"
-              value={itemNote}
-              onChange={(e) => setItemNote(e.target.value)}
-              placeholder="e.g. Caulking"
-              className="w-full p-2 border border-gray-300 rounded bg-white"
-            />
-          </div>
-        </div>
-
-        {/* LIVE SLACK PREVIEW */}
-        {formattedCaption && (
-          <div className="bg-[#F4F3ED] p-2.5 rounded border border-gray-300 text-xs flex flex-col gap-0.5">
-            <span className="text-[10px] font-bold uppercase text-gray-500">Slack Message Preview:</span>
-            <span className="font-bold text-gray-900">{formattedCaption}</span>
+        {/* LIVE BACKGROUND QUEUE STATUS */}
+        {queueJobs.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            {queueJobs.map(job => (
+              <div
+                key={job.id}
+                className={`px-3 py-2 rounded border text-xs font-semibold flex items-center justify-between gap-2 ${
+                  job.status === 'done'
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : job.status === 'error'
+                    ? 'bg-red-50 border-red-300 text-red-900'
+                    : 'bg-blue-50 border-blue-200 text-blue-900'
+                }`}
+              >
+                <span className="truncate">
+                  {job.status === 'processing' && '⏳ '}
+                  {job.label}
+                </span>
+                {job.status !== 'processing' && (
+                  <button
+                    type="button"
+                    onClick={() => setQueueJobs(prev => prev.filter(j => j.id !== job.id))}
+                    className="text-[10px] font-bold opacity-70 hover:opacity-100 shrink-0"
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
         )}
 
-        <button
-          type="button"
-          disabled={isScanning || isUploadingToSlack || !imageUrl}
-          onClick={handleSendToSlack}
-          className="w-full bg-[#5B7049] hover:bg-[#465638] text-white py-2.5 rounded-lg text-xs font-bold shadow-sm transition disabled:opacity-40"
-        >
-          {isUploadingToSlack ? '⏳ Uploading Photo to Slack...' : `🚀 Post Receipt to ${selectedCompany || 'Company'} Slack`}
-        </button>
+        {/* OPTIONAL PRE-FILL OVERRIDES */}
+        <details className="bg-gray-50 border border-gray-200 rounded-lg p-3 text-xs">
+          <summary className="font-bold text-gray-700 cursor-pointer select-none">
+            ✏️ Optional: Pre-fill Total / Store / Item before snapping
+          </summary>
+          <p className="text-[10px] text-gray-500 mt-1 mb-2.5">
+            Leave blank for automatic AI reading, or fill in any field to override Gemini.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="text"
+              value={manualTotal}
+              onChange={(e) => setManualTotal(e.target.value)}
+              placeholder="Total ($) e.g. 15.00"
+              className="p-2 border border-gray-300 rounded bg-white font-bold"
+            />
+            <input
+              type="text"
+              value={manualVendor}
+              onChange={(e) => setManualVendor(e.target.value)}
+              placeholder="Store e.g. Ace Hardware"
+              className="p-2 border border-gray-300 rounded bg-white font-bold"
+            />
+            <input
+              type="text"
+              value={manualNote}
+              onChange={(e) => setManualNote(e.target.value)}
+              placeholder="Item / Note e.g. Caulking"
+              className="sm:col-span-2 p-2 border border-gray-300 rounded bg-white"
+            />
+          </div>
+        </details>
       </div>
 
-      {/* RIGHT COLUMN: RECEIPT LOG & CSV EXPORT */}
+      {/* RIGHT COLUMN: SPENDING TRACKER, FILTERS & RECEIPT LOG */}
       <div className="lg:col-span-7 bg-white p-5 rounded-lg border border-gray-200 shadow-xs flex flex-col gap-3">
         <div className="flex flex-wrap justify-between items-center gap-2 border-b border-gray-200 pb-3">
           <div>
-            <h3 className="font-bold text-sm text-gray-900">Recent Uploaded Receipts ({filteredReceipts.length})</h3>
-            <p className="text-[11px] text-gray-500">Automatically logged every time a receipt is posted to Slack.</p>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="font-bold text-sm text-gray-900">
+                Uploaded Receipts ({filteredReceipts.length})
+              </h3>
+              <span className="bg-emerald-100 text-emerald-900 border border-emerald-300 px-2.5 py-0.5 rounded-full text-xs font-bold">
+                Total Spend: ${filteredTotalSpend.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </span>
+            </div>
+            <p className="text-[11px] text-gray-500 mt-0.5">
+              Filter by company or employee to track expenses. Images auto-delete after 60 days (archived in Slack).
+            </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <select
               value={filterCompany}
               onChange={(e) => setFilterCompany(e.target.value)}
@@ -412,6 +417,18 @@ export default function ReceiptScannerTool({
                 <option key={c} value={c}>{c}</option>
               ))}
             </select>
+
+            <select
+              value={filterEmployee}
+              onChange={(e) => setFilterEmployee(e.target.value)}
+              className="p-1.5 text-xs font-bold border border-gray-300 rounded bg-white"
+            >
+              <option value="ALL">All Employees</option>
+              {distinctUploaders.map(emp => (
+                <option key={emp} value={emp}>{emp}</option>
+              ))}
+            </select>
+
             <button
               type="button"
               onClick={handleExportCsv}
@@ -427,7 +444,7 @@ export default function ReceiptScannerTool({
             <p className="text-xs text-gray-400 italic text-center py-8">Loading receipt log...</p>
           ) : filteredReceipts.length === 0 ? (
             <p className="text-xs text-gray-400 italic text-center py-8">
-              No receipts uploaded yet. Snap a receipt on the left to post it to Slack.
+              No receipts match the current filters.
             </p>
           ) : (
             filteredReceipts.map(r => (
@@ -436,13 +453,23 @@ export default function ReceiptScannerTool({
                 className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-gray-50 border border-gray-200 text-xs"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <a href={r.image_url} target="_blank" rel="noopener noreferrer" className="shrink-0">
-                    <img
-                      src={r.image_url}
-                      alt={r.vendor}
-                      className="w-11 h-11 rounded object-cover border border-gray-300 hover:opacity-85 transition"
-                    />
-                  </a>
+                  {r.image_url ? (
+                    <a href={r.image_url} target="_blank" rel="noopener noreferrer" className="shrink-0">
+                      <img
+                        src={r.image_url}
+                        alt={r.vendor}
+                        className="w-11 h-11 rounded object-cover border border-gray-300 hover:opacity-85 transition"
+                      />
+                    </a>
+                  ) : (
+                    <div
+                      title="Photo archived in Slack after 60 days"
+                      className="w-11 h-11 rounded bg-gray-200/70 border border-gray-300 flex items-center justify-center text-[9px] font-bold text-gray-500 text-center shrink-0 p-1"
+                    >
+                      In Slack
+                    </div>
+                  )}
+
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-bold text-gray-900">
@@ -451,23 +478,35 @@ export default function ReceiptScannerTool({
                       <span className="text-[10px] font-bold bg-gray-200 text-gray-700 px-1.5 py-0.5 rounded">
                         {r.company}
                       </span>
+                      <span className="text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-200 px-1.5 py-0.5 rounded">
+                        👤 {r.uploaded_by}
+                      </span>
                     </div>
                     <div className="text-[11px] text-gray-500 truncate mt-0.5">
                       {r.item_note ? `${r.item_note} • ` : ''}
-                      {r.uploaded_by}
-                      {r.created_at ? ` • ${new Date(r.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}` : ''}
+                      {r.created_at
+                        ? new Date(r.created_at).toLocaleDateString('en-US', {
+                            month: 'short',
+                            day: 'numeric',
+                            year: 'numeric'
+                          })
+                        : ''}
                     </div>
                   </div>
                 </div>
 
-                <a
-                  href={r.image_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-[11px] font-bold text-blue-600 hover:underline shrink-0"
-                >
-                  View Photo ↗
-                </a>
+                {r.image_url ? (
+                  <a
+                    href={r.image_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[11px] font-bold text-blue-600 hover:underline shrink-0"
+                  >
+                    View Photo ↗
+                  </a>
+                ) : (
+                  <span className="text-[10px] text-gray-400 italic shrink-0">Photo in Slack</span>
+                )}
               </div>
             ))
           )}

@@ -1,4 +1,47 @@
 // api/receipt-scanner.js
+import { createClient } from '@supabase/supabase-js';
+
+export const maxDuration = 60;
+
+async function sendFailsafeAlert(supabase, uploadedBy, company, errorReason, slackToken) {
+  if (!uploadedBy) return;
+
+  const alertText = `⚠️ Receipt Upload Failed (${company}): ${errorReason}. Please re-post manually or retry in Tasky Tools.`;
+
+  if (supabase) {
+    await supabase.from('notifications').insert({
+      text: alertText,
+      type: 'deadline',
+      target_type: 'userName',
+      target_value: uploadedBy,
+      read: false
+    }).catch(() => {});
+
+    if (slackToken) {
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select('slack_user_id')
+        .eq('name', uploadedBy)
+        .single();
+
+      const slackUserId = (profile?.slack_user_id || '').trim();
+      if (slackUserId) {
+        await fetch('https://slack.com/api/chat.postMessage', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            Authorization: `Bearer ${slackToken}`
+          },
+          body: JSON.stringify({
+            channel: slackUserId,
+            text: alertText
+          })
+        }).catch(() => {});
+      }
+    }
+  }
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -7,25 +50,45 @@ export default async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  const { mode } = req.body || {};
+  const geminiKey = process.env.GEMINI_API_KEY;
+  const slackToken = process.env.SLACK_BOT_TOKEN;
+  const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
+  const supabaseKey =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY;
 
-  // --- MODE 1: GEMINI RECEIPT SCAN ---
-  if (mode === 'scan') {
-    const geminiKey = process.env.GEMINI_API_KEY;
-    if (!geminiKey) {
-      return res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
-    }
+  const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
 
-    const { imageUrl } = req.body || {};
-    if (!imageUrl) {
-      return res.status(400).json({ error: 'Missing imageUrl.' });
-    }
+  const {
+    company = '',
+    channelId = '',
+    imageUrl = '',
+    filename = 'receipt.jpg',
+    uploadedBy = 'Team Member',
+    manualTotal = '',
+    manualVendor = '',
+    manualNote = ''
+  } = req.body || {};
 
-    try {
-      const imgRes = await fetch(imageUrl);
-      if (!imgRes.ok) throw new Error(`Failed to fetch receipt image (${imgRes.status}).`);
-      const mimeType = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
-      const base64Data = Buffer.from(await imgRes.arrayBuffer()).toString('base64');
+  if (!imageUrl || !channelId) {
+    return res.status(400).json({ error: 'Missing imageUrl or channelId.' });
+  }
+
+  try {
+    // 1. Download compressed image once
+    const imgRes = await fetch(imageUrl);
+    if (!imgRes.ok) throw new Error(`Could not fetch receipt image (${imgRes.status}).`);
+    const mimeType = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+    const imgBuffer = Buffer.from(await imgRes.arrayBuffer());
+
+    let finalTotal = String(manualTotal || '').replace(/[^0-9.]/g, '').trim();
+    let finalVendor = String(manualVendor || '').trim();
+    let finalNote = String(manualNote || '').trim();
+
+    // 2. Run Gemini OCR only if Total or Store wasn't manually provided
+    if (!finalTotal || !finalVendor) {
+      if (!geminiKey) throw new Error('GEMINI_API_KEY is not configured on the server.');
 
       const requestBody = {
         contents: [
@@ -33,16 +96,15 @@ export default async function handler(req, res) {
             role: 'user',
             parts: [
               {
-                text: `Extract the purchase details from this receipt photo.
-Return JSON with:
-- "total": The final total amount paid as a plain number string with 2 decimals and NO dollar sign (e.g. "15.00" or "151.38").
-- "vendor": The concise, recognizable store or business name (e.g. "Ace Hardware", "Home Depot", "Bonnie Brae Cleaners").
-- "item_note": A very short 1-4 word summary of what was bought if clearly visible on the receipt (e.g. "Caulking", "Cleaning Supplies", "Dry Cleaning"), or "" if no line items are listed.`
+                text: `Extract receipt details as JSON:
+- "total": Final total paid with 2 decimals and NO dollar sign (e.g. "15.00").
+- "vendor": Short recognizable store name (e.g. "Circle K", "Ace Hardware").
+- "item_note": 1-3 word summary of items bought (e.g. "Fuel", "Caulking"), or "" if unclear.`
               },
               {
                 inlineData: {
                   mimeType,
-                  data: base64Data
+                  data: imgBuffer.toString('base64')
                 }
               }
             ]
@@ -63,10 +125,10 @@ Return JSON with:
         }
       };
 
-      const models = ['gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+      // Use fastest Flash models first for low latency
+      const models = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
       let geminiData = null;
-      let lastError = '';
-      let lastStatus = 500;
+      let lastErr = '';
 
       for (const model of models) {
         try {
@@ -83,117 +145,106 @@ Return JSON with:
             geminiData = json;
             break;
           }
-          lastStatus = apiRes.status;
-          lastError = json.error?.message || `Gemini ${model} failed (${apiRes.status})`;
-        } catch (err) {
-          lastError = err.message;
+          lastErr = json.error?.message || `Gemini ${model} error (${apiRes.status})`;
+        } catch (e) {
+          lastErr = e.message;
         }
       }
 
       if (!geminiData) {
-        return res.status(lastStatus === 429 ? 429 : 503).json({
-          error: lastError || 'Receipt scan failed. Please retry.'
-        });
+        throw new Error(lastErr || 'AI could not read receipt (API busy/rate-limited).');
       }
 
-      const rawText = geminiData.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-      const parsed = JSON.parse(rawText);
-
-      return res.status(200).json({
-        success: true,
-        total: String(parsed.total || '').replace(/[^0-9.]/g, ''),
-        vendor: String(parsed.vendor || '').trim(),
-        itemNote: String(parsed.item_note || '').trim()
-      });
-    } catch (err) {
-      console.error('Receipt Scan Error:', err);
-      return res.status(500).json({ error: err.message });
+      const parsed = JSON.parse(geminiData.candidates?.[0]?.content?.parts?.[0]?.text || '{}');
+      if (!finalTotal) finalTotal = String(parsed.total || '').replace(/[^0-9.]/g, '').trim() || '0.00';
+      if (!finalVendor) finalVendor = String(parsed.vendor || '').trim() || 'Unknown Vendor';
+      if (!finalNote) finalNote = String(parsed.item_note || '').trim();
     }
+
+    // 3. Build formatted Slack caption with Employee Name included
+    const parts = [`$${finalTotal}`, finalVendor];
+    if (finalNote) parts.push(finalNote);
+    const caption = `${uploadedBy}: ${parts.join(' - ')}`;
+
+    // 4. Upload native file + caption to Slack
+    if (!slackToken) throw new Error('SLACK_BOT_TOKEN is not configured on the server.');
+
+    const initParams = new URLSearchParams({
+      filename,
+      length: String(imgBuffer.byteLength)
+    });
+
+    const initRes = await fetch('https://slack.com/api/files.getUploadURLExternal', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${slackToken}`,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: initParams.toString()
+    });
+
+    const initData = await initRes.json();
+    if (!initData.ok) {
+      throw new Error(
+        initData.error === 'missing_scope'
+          ? 'Slack Bot is missing "files:write" scope.'
+          : `Slack upload init error: ${initData.error}`
+      );
+    }
+
+    const putRes = await fetch(initData.upload_url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: imgBuffer
+    });
+    if (!putRes.ok) throw new Error(`Slack binary upload failed (HTTP ${putRes.status}).`);
+
+    const completeRes = await fetch('https://slack.com/api/files.completeUploadExternal', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${slackToken}`,
+        'Content-Type': 'application/json; charset=utf-8'
+      },
+      body: JSON.stringify({
+        files: [{ id: initData.file_id, title: filename }],
+        channel_id: channelId.trim(),
+        initial_comment: caption
+      })
+    });
+
+    const completeData = await completeRes.json();
+    if (!completeData.ok) {
+      throw new Error(
+        completeData.error === 'not_in_channel' || completeData.error === 'channel_not_found'
+          ? `Tasky bot is not invited to channel ${channelId}.`
+          : `Slack post error: ${completeData.error}`
+      );
+    }
+
+    // 5. Save receipt record to Supabase
+    const newRecord = {
+      id: `rcpt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      company,
+      total_amount: finalTotal,
+      vendor: finalVendor,
+      item_note: finalNote,
+      image_url: imageUrl,
+      uploaded_by: uploadedBy,
+      slack_channel_id: channelId.trim()
+    };
+
+    if (supabase) {
+      await supabase.from('receipts').insert(newRecord);
+    }
+
+    return res.status(200).json({
+      success: true,
+      receipt: { ...newRecord, created_at: new Date().toISOString() },
+      caption
+    });
+  } catch (err) {
+    console.error('Receipt Background Pipeline Error:', err);
+    await sendFailsafeAlert(supabase, uploadedBy, company, err.message, slackToken);
+    return res.status(500).json({ error: err.message });
   }
-
-  // --- MODE 2: NATIVE SLACK FILE UPLOAD ---
-  if (mode === 'upload') {
-    const slackToken = process.env.SLACK_BOT_TOKEN;
-    if (!slackToken) {
-      return res.status(500).json({ error: 'SLACK_BOT_TOKEN is not configured on the server.' });
-    }
-
-    const { channelId, caption, imageUrl, filename = 'receipt.jpg' } = req.body || {};
-    if (!channelId || !imageUrl) {
-      return res.status(400).json({ error: 'Missing channelId or imageUrl.' });
-    }
-
-    try {
-      const imgRes = await fetch(imageUrl);
-      if (!imgRes.ok) throw new Error(`Could not fetch receipt image (${imgRes.status}).`);
-      const imgBuffer = Buffer.from(await imgRes.arrayBuffer());
-
-      // Step 1: Request external upload URL from Slack
-      const params = new URLSearchParams({
-        filename,
-        length: String(imgBuffer.byteLength)
-      });
-
-      const initRes = await fetch('https://slack.com/api/files.getUploadURLExternal', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${slackToken}`,
-          'Content-Type': 'application/x-www-form-urlencoded'
-        },
-        body: params.toString()
-      });
-
-      const initData = await initRes.json();
-      if (!initData.ok) {
-        if (initData.error === 'missing_scope') {
-          throw new Error(
-            'Slack Bot is missing the "files:write" scope. Add "files:write" under OAuth & Permissions in your Slack App and reinstall it to your workspace.'
-          );
-        }
-        throw new Error(`Slack upload init error: ${initData.error}`);
-      }
-
-      // Step 2: Upload raw image bytes to Slack's upload_url
-      const putRes = await fetch(initData.upload_url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: imgBuffer
-      });
-
-      if (!putRes.ok) {
-        throw new Error(`Slack binary upload failed (HTTP ${putRes.status}).`);
-      }
-
-      // Step 3: Complete upload & post to target channel with formatted caption
-      const completeRes = await fetch('https://slack.com/api/files.completeUploadExternal', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${slackToken}`,
-          'Content-Type': 'application/json; charset=utf-8'
-        },
-        body: JSON.stringify({
-          files: [{ id: initData.file_id, title: filename }],
-          channel_id: channelId.trim(),
-          initial_comment: caption || ''
-        })
-      });
-
-      const completeData = await completeRes.json();
-      if (!completeData.ok) {
-        if (completeData.error === 'not_in_channel' || completeData.error === 'channel_not_found') {
-          throw new Error(
-            `Tasky bot is not in channel ${channelId}. Open that Slack channel and invite your Tasky bot first.`
-          );
-        }
-        throw new Error(`Slack complete upload error: ${completeData.error}`);
-      }
-
-      return res.status(200).json({ success: true, fileId: initData.file_id });
-    } catch (err) {
-      console.error('Slack Receipt Upload Error:', err);
-      return res.status(500).json({ error: err.message });
-    }
-  }
-
-  return res.status(400).json({ error: 'Invalid mode. Expected "scan" or "upload".' });
 }
