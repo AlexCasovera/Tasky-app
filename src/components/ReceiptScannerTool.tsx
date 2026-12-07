@@ -10,31 +10,44 @@ export default function ReceiptScannerTool({
   masterCompanyList,
   companiesData
 }) {
-  const [selectedCompany, setSelectedCompany] = useState(() => masterCompanyList[0] || '');
+  const isAdmin = String(userRole || '').toLowerCase() === 'admin';
+
+  // Only show companies enabled for Receipt Scanner
+  const enabledCompanies = masterCompanyList.filter(compName => {
+    const compObj = (companiesData || []).find(c => c.name === compName);
+    return compObj ? compObj.receipts_enabled !== false : true;
+  });
+
+  const [selectedCompany, setSelectedCompany] = useState('');
   const [receipts, setReceipts] = useState([]);
   const [filterCompany, setFilterCompany] = useState('ALL');
   const [filterEmployee, setFilterEmployee] = useState('ALL');
   const [isLoadingLog, setIsLoadingLog] = useState(true);
 
-  // Optional pre-fill overrides (blank = AI extracts automatically)
+  // Optional pre-fill overrides
   const [manualTotal, setManualTotal] = useState('');
   const [manualVendor, setManualVendor] = useState('');
   const [manualNote, setManualNote] = useState('');
   const [isDragging, setIsDragging] = useState(false);
 
+  // Admin Inline Edit State
+  const [editingReceiptId, setEditingReceiptId] = useState(null);
+  const [editCompany, setEditCompany] = useState('');
+  const [editTotal, setEditTotal] = useState('');
+  const [editVendor, setEditVendor] = useState('');
+  const [editNote, setEditNote] = useState('');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
   // Non-blocking background queue
   const [queueJobs, setQueueJobs] = useState([]);
   const fileInputRef = useRef(null);
 
-  const isAdmin = String(userRole || '').toLowerCase() === 'admin';
-
   useEffect(() => {
-    if (!selectedCompany && masterCompanyList.length > 0) {
-      setSelectedCompany(masterCompanyList[0]);
+    if (selectedCompany && !enabledCompanies.includes(selectedCompany)) {
+      setSelectedCompany('');
     }
-  }, [masterCompanyList]);
+  }, [enabledCompanies.join(',')]);
 
-  // Prune receipt images older than 60 days while preserving the database log
   const pruneExpiredReceiptPhotos = async (rows) => {
     const cutoffMs = Date.now() - 60 * 24 * 60 * 60 * 1000;
     const expiredWithPhotos = (rows || []).filter(r => {
@@ -86,7 +99,6 @@ export default function ReceiptScannerTool({
   const selectedCompObj = (companiesData || []).find(c => c.name === selectedCompany);
   const targetChannelId = (selectedCompObj?.receipts_slack_channel_id || '').trim();
 
-  // Immediately enqueues the receipt and runs compression + AI OCR + Slack upload in the background
   const handleReceiptFilesQueued = async (fileList) => {
     const files = Array.from(fileList || []).filter(f => f && f.type.startsWith('image/'));
     if (files.length === 0) {
@@ -100,7 +112,6 @@ export default function ReceiptScannerTool({
       );
     }
 
-    // Snapshot optional manual fields and immediately clear form for next receipt
     const snapCompany = selectedCompany;
     const snapChannelId = targetChannelId;
     const snapTotal = manualTotal.trim();
@@ -120,7 +131,6 @@ export default function ReceiptScannerTool({
         ...prev
       ]);
 
-      // Fire-and-forget async worker so UI stays 100% responsive
       (async () => {
         try {
           const compressed = await compressImage(rawFile, 1280, 1280, 0.72);
@@ -186,7 +196,6 @@ export default function ReceiptScannerTool({
             )
           );
 
-          // Auto-dismiss success toast after 6 seconds
           setTimeout(() => {
             setQueueJobs(prev => prev.filter(j => j.id !== jobId));
           }, 6000);
@@ -203,7 +212,65 @@ export default function ReceiptScannerTool({
     }
   };
 
+  // Admin Edit & Delete Handlers
+  const handleStartEditReceipt = (r) => {
+    setEditingReceiptId(r.id);
+    setEditCompany(r.company || enabledCompanies[0] || '');
+    setEditTotal(String(r.total_amount || ''));
+    setEditVendor(r.vendor || '');
+    setEditNote(r.item_note || '');
+  };
+
+  const handleSaveEditReceipt = async (receiptId) => {
+    const cleanTotal = editTotal.trim().replace(/[^0-9.]/g, '');
+    if (!cleanTotal || !editVendor.trim()) {
+      return alert('Total amount and Store / Vendor are required.');
+    }
+
+    setIsSavingEdit(true);
+    try {
+      const updates = {
+        company: editCompany,
+        total_amount: cleanTotal,
+        vendor: editVendor.trim(),
+        item_note: editNote.trim()
+      };
+
+      const { error } = await supabase
+        .from('receipts')
+        .update(updates)
+        .eq('id', receiptId);
+
+      if (error) throw error;
+
+      setReceipts(prev =>
+        prev.map(r => (r.id === receiptId ? { ...r, ...updates } : r))
+      );
+      setEditingReceiptId(null);
+    } catch (err) {
+      alert(`Error updating receipt: ${err.message}`);
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
+
+  const handleDeleteReceipt = async (r) => {
+    if (!window.confirm(`Delete receipt "$${r.total_amount} — ${r.vendor}" from the log?`)) return;
+
+    if (r.image_url) {
+      await deleteStorageUrls([r.image_url]).catch(() => {});
+    }
+    const { error } = await supabase.from('receipts').delete().eq('id', r.id);
+    if (error) {
+      alert(`Error deleting receipt: ${error.message}`);
+      return;
+    }
+    setReceipts(prev => prev.filter(item => item.id !== r.id));
+    if (editingReceiptId === r.id) setEditingReceiptId(null);
+  };
+
   const distinctUploaders = [...new Set(receipts.map(r => r.uploaded_by).filter(Boolean))];
+  const filterCompanyOptions = [...new Set([...enabledCompanies, ...receipts.map(r => r.company).filter(Boolean)])];
 
   const filteredReceipts = receipts.filter(r => {
     const compMatch = filterCompany === 'ALL' || r.company === filterCompany;
@@ -275,31 +342,49 @@ export default function ReceiptScannerTool({
               )
             )}
           </div>
-          <select
-            value={selectedCompany}
-            onChange={(e) => setSelectedCompany(e.target.value)}
-            className="w-full p-2 text-xs font-bold border border-gray-300 rounded bg-white"
-          >
-            {masterCompanyList.map(c => (
-              <option key={c} value={c}>{c}</option>
-            ))}
-          </select>
+          {enabledCompanies.length === 0 ? (
+            <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded p-2">
+              No companies are enabled for the Receipt Scanner. Enable at least one company in <strong>Settings → Company Management</strong>.
+            </p>
+          ) : (
+            <select
+              value={selectedCompany}
+              onChange={(e) => setSelectedCompany(e.target.value)}
+              className={`w-full p-2 text-xs font-bold border rounded bg-white ${
+                !selectedCompany ? 'border-amber-400 text-gray-500' : 'border-gray-300 text-gray-900'
+              }`}
+            >
+              <option value="">Select a company...</option>
+              {enabledCompanies.map(c => (
+                <option key={c} value={c}>{c}</option>
+              ))}
+            </select>
+          )}
         </div>
 
-        {/* 1-TAP CAMERA / DROPZONE (IMMEDIATELY DISPATCHES TO BACKGROUND) */}
+       {/* 1-TAP CAMERA / DROPZONE */}
         <div
-          onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (selectedCompany) setIsDragging(true);
+          }}
           onDragLeave={() => setIsDragging(false)}
           onDrop={(e) => {
             e.preventDefault();
             setIsDragging(false);
+            if (!selectedCompany) return alert('Please select a company first.');
             if (e.dataTransfer.files?.length) handleReceiptFilesQueued(e.dataTransfer.files);
           }}
-          onClick={() => fileInputRef.current?.click()}
-          className={`p-5 rounded-lg border-2 border-dashed cursor-pointer transition text-center flex flex-col items-center gap-1.5 ${
-            isDragging
-              ? 'border-blue-500 bg-blue-50'
-              : 'border-[#5B7049]/50 bg-[#F4F3ED]/60 hover:bg-[#F4F3ED]'
+          onClick={() => {
+            if (!selectedCompany) return alert('Please select a company first.');
+            fileInputRef.current?.click();
+          }}
+          className={`p-5 rounded-lg border-2 border-dashed transition text-center flex flex-col items-center gap-1.5 ${
+            !selectedCompany
+              ? 'border-gray-200 bg-gray-100 opacity-60 cursor-not-allowed'
+              : isDragging
+              ? 'border-blue-500 bg-blue-50 cursor-pointer'
+              : 'border-[#5B7049]/50 bg-[#F4F3ED]/60 hover:bg-[#F4F3ED] cursor-pointer'
           }`}
         >
           <input
@@ -316,7 +401,9 @@ export default function ReceiptScannerTool({
 
           <span className="text-3xl">📸</span>
           <span className="text-xs font-bold text-gray-900">
-            Tap to Snap or Drop Receipt(s)
+            {selectedCompany
+              ? `Tap to Snap or Drop Receipt(s) for ${selectedCompany}`
+              : 'Select a Company Above to Unlock Receipt Uploader'}
           </span>
           <span className="text-[10px] text-gray-500">
             Auto-compressed • AI scans & posts to Slack in background • Photos auto-clean after 60 days
@@ -413,7 +500,7 @@ export default function ReceiptScannerTool({
               className="p-1.5 text-xs font-bold border border-gray-300 rounded bg-white"
             >
               <option value="ALL">All Companies</option>
-              {masterCompanyList.map(c => (
+              {filterCompanyOptions.map(c => (
                 <option key={c} value={c}>{c}</option>
               ))}
             </select>
@@ -447,68 +534,154 @@ export default function ReceiptScannerTool({
               No receipts match the current filters.
             </p>
           ) : (
-            filteredReceipts.map(r => (
-              <div
-                key={r.id}
-                className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-gray-50 border border-gray-200 text-xs"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  {r.image_url ? (
-                    <a href={r.image_url} target="_blank" rel="noopener noreferrer" className="shrink-0">
-                      <img
-                        src={r.image_url}
-                        alt={r.vendor}
-                        className="w-11 h-11 rounded object-cover border border-gray-300 hover:opacity-85 transition"
-                      />
-                    </a>
-                  ) : (
-                    <div
-                      title="Photo archived in Slack after 60 days"
-                      className="w-11 h-11 rounded bg-gray-200/70 border border-gray-300 flex items-center justify-center text-[9px] font-bold text-gray-500 text-center shrink-0 p-1"
-                    >
-                      In Slack
-                    </div>
-                  )}
+            filteredReceipts.map(r => {
+              const isEditingThis = editingReceiptId === r.id;
 
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-bold text-gray-900">
-                        ${r.total_amount} — {r.vendor}
-                      </span>
-                      <span className="text-[10px] font-bold bg-gray-200 text-gray-700 px-1.5 py-0.5 rounded">
-                        {r.company}
-                      </span>
-                      <span className="text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-200 px-1.5 py-0.5 rounded">
-                        👤 {r.uploaded_by}
-                      </span>
+              if (isEditingThis && isAdmin) {
+                return (
+                  <div
+                    key={r.id}
+                    className="p-3 rounded-lg bg-blue-50/60 border border-blue-300 text-xs flex flex-col gap-2"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <select
+                        value={editCompany}
+                        onChange={(e) => setEditCompany(e.target.value)}
+                        className="p-1.5 border border-gray-300 rounded bg-white font-bold"
+                      >
+                        {filterCompanyOptions.map(c => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={editTotal}
+                        onChange={(e) => setEditTotal(e.target.value)}
+                        placeholder="Total ($)"
+                        className="p-1.5 border border-gray-300 rounded bg-white font-bold"
+                      />
+                      <input
+                        type="text"
+                        value={editVendor}
+                        onChange={(e) => setEditVendor(e.target.value)}
+                        placeholder="Store / Vendor"
+                        className="p-1.5 border border-gray-300 rounded bg-white font-bold"
+                      />
                     </div>
-                    <div className="text-[11px] text-gray-500 truncate mt-0.5">
-                      {r.item_note ? `${r.item_note} • ` : ''}
-                      {r.created_at
-                        ? new Date(r.created_at).toLocaleDateString('en-US', {
-                            month: 'short',
-                            day: 'numeric',
-                            year: 'numeric'
-                          })
-                        : ''}
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <input
+                        type="text"
+                        value={editNote}
+                        onChange={(e) => setEditNote(e.target.value)}
+                        placeholder="Item / Description (optional)"
+                        className="flex-1 min-w-[160px] p-1.5 border border-gray-300 rounded bg-white"
+                      />
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setEditingReceiptId(null)}
+                          className="text-gray-500 font-bold hover:underline px-2"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingEdit}
+                          onClick={() => handleSaveEditReceipt(r.id)}
+                          className="bg-emerald-700 hover:bg-emerald-800 text-white px-3 py-1 rounded font-bold"
+                        >
+                          {isSavingEdit ? 'Saving...' : 'Save Changes'}
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
+                );
+              }
 
-                {r.image_url ? (
-                  <a
-                    href={r.image_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-[11px] font-bold text-blue-600 hover:underline shrink-0"
-                  >
-                    View Photo ↗
-                  </a>
-                ) : (
-                  <span className="text-[10px] text-gray-400 italic shrink-0">Photo in Slack</span>
-                )}
-              </div>
-            ))
+              return (
+                <div
+                  key={r.id}
+                  className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-gray-50 border border-gray-200 text-xs"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    {r.image_url ? (
+                      <a href={r.image_url} target="_blank" rel="noopener noreferrer" className="shrink-0">
+                        <img
+                          src={r.image_url}
+                          alt={r.vendor}
+                          className="w-11 h-11 rounded object-cover border border-gray-300 hover:opacity-85 transition"
+                        />
+                      </a>
+                    ) : (
+                      <div
+                        title="Photo archived in Slack after 60 days"
+                        className="w-11 h-11 rounded bg-gray-200/70 border border-gray-300 flex items-center justify-center text-[9px] font-bold text-gray-500 text-center shrink-0 p-1"
+                      >
+                        In Slack
+                      </div>
+                    )}
+
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-bold text-gray-900">
+                          ${r.total_amount} — {r.vendor}
+                        </span>
+                        <span className="text-[10px] font-bold bg-gray-200 text-gray-700 px-1.5 py-0.5 rounded">
+                          {r.company}
+                        </span>
+                        <span className="text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-200 px-1.5 py-0.5 rounded">
+                          👤 {r.uploaded_by}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-gray-500 truncate mt-0.5">
+                        {r.item_note ? `${r.item_note} • ` : ''}
+                        {r.created_at
+                          ? new Date(r.created_at).toLocaleDateString('en-US', {
+                              month: 'short',
+                              day: 'numeric',
+                              year: 'numeric'
+                            })
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    {r.image_url ? (
+                      <a
+                        href={r.image_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[11px] font-bold text-blue-600 hover:underline"
+                      >
+                        View Photo ↗
+                      </a>
+                    ) : (
+                      <span className="text-[10px] text-gray-400 italic">In Slack</span>
+                    )}
+
+                    {isAdmin && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleStartEditReceipt(r)}
+                          className="text-[11px] font-bold text-gray-600 hover:text-blue-700 hover:underline"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteReceipt(r)}
+                          className="text-[11px] font-bold text-red-500 hover:text-red-700 hover:underline"
+                        >
+                          Delete
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })
           )}
         </div>
       </div>

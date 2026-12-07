@@ -16,10 +16,8 @@ const formatSeconds = (sec) => {
   return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 };
 
-// Splits single-blob transcripts into clean speaker turns
 function parseTranscriptTurns(rawText) {
   if (!rawText || !rawText.trim()) return [];
-  // Normalize inline "Speaker 1:" or "Name:" patterns onto new lines
   const normalized = rawText
     .replace(/\r\n/g, '\n')
     .replace(/\s+(?=(?:Speaker\s+\d+|[A-Z][a-zA-Z0-9 .'-]{1,24}):\s)/g, '\n\n');
@@ -69,8 +67,7 @@ export default function ToolsHub({
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [processingStage, setProcessingStage] = useState('');
+  const [isUploadingAudio, setIsUploadingAudio] = useState(false);
   const [isDraggingAudio, setIsDraggingAudio] = useState(false);
 
   // Editable Action Items State for Selected Meeting
@@ -112,6 +109,32 @@ export default function ToolsHub({
 
   useEffect(() => {
     fetchMeetings();
+
+    // Realtime subscription so background completions appear automatically
+    const channel = supabase
+      .channel('meeting-notes-realtime')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'meeting_notes' },
+        (payload) => {
+          if (payload.eventType === 'UPDATE' && payload.new) {
+            setMeetings(prev =>
+              prev.map(m => (m.id === payload.new.id ? payload.new : m))
+            );
+          } else if (payload.eventType === 'INSERT' && payload.new) {
+            setMeetings(prev =>
+              prev.some(m => m.id === payload.new.id) ? prev : [payload.new, ...prev]
+            );
+          } else if (payload.eventType === 'DELETE' && payload.old) {
+            setMeetings(prev => prev.filter(m => m.id !== payload.old.id));
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
   }, [userRole, currentUserName]);
 
   const selectedMeeting = meetings.find(m => m.id === selectedMeetingId) || null;
@@ -140,7 +163,7 @@ export default function ToolsHub({
     );
     setDetailTab('summary');
     setTranscriptSearch('');
-  }, [selectedMeeting?.id]);
+  }, [selectedMeeting?.id, selectedMeeting?.status]);
 
   const cleanupMediaResources = () => {
     if (timerRef.current) clearInterval(timerRef.current);
@@ -180,7 +203,6 @@ export default function ToolsHub({
           return alert('Tab/system audio capture is only supported on desktop Chrome/Edge. Switch to "In-Person Mic" on mobile.');
         }
 
-        // Capture Google Meet tab audio + user's microphone and mix them together
         const displayStream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
           audio: true
@@ -208,7 +230,6 @@ export default function ToolsHub({
         sysSource.connect(dest);
         micSource.connect(dest);
 
-        // Stop recording automatically if user clicks "Stop sharing" in Chrome's top bar
         systemAudioTracks[0].onended = () => {
           if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
             handleStopRecording();
@@ -240,9 +261,10 @@ export default function ToolsHub({
       ];
       const chosenType = preferredTypes.find(t => window.MediaRecorder?.isTypeSupported(t)) || '';
 
+      // 24 kbps mono voice bitrate = ~10.8 MB per hour (fast upload + direct inline Gemini processing)
       const recorder = new MediaRecorder(
         recordStream,
-        chosenType ? { mimeType: chosenType, audioBitsPerSecond: 32000 } : undefined
+        chosenType ? { mimeType: chosenType, audioBitsPerSecond: 24000 } : undefined
       );
 
       audioChunksRef.current = [];
@@ -262,7 +284,7 @@ export default function ToolsHub({
         const ext = blobType.includes('mp4') ? 'm4a' : blobType.includes('ogg') ? 'ogg' : 'webm';
         const recordedFile = new File([audioBlob], `meeting-${Date.now()}.${ext}`, { type: blobType });
 
-        await processAudioFile(recordedFile, durationSnapshotRef.current);
+        await uploadAndQueueBackgroundAnalysis(recordedFile, durationSnapshotRef.current);
       };
 
       mediaRecorderRef.current = recorder;
@@ -328,15 +350,80 @@ export default function ToolsHub({
     setElapsedSeconds(0);
   };
 
-  const processAudioFile = async (file, durationSec = 0) => {
+  // Triggers server-side Gemini processing without blocking the UI
+  const triggerBackgroundGeminiJob = (jobPayload) => {
+    (async () => {
+      try {
+        let res;
+        try {
+          res = await fetch(`${API_BASE_URL}/api/meeting-notes`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(jobPayload)
+          });
+          if (res.status === 404) throw new Error('Primary endpoint 404');
+        } catch {
+          res = await fetch('/api/meeting-notes', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(jobPayload)
+          });
+        }
+
+        const rawText = await res.text();
+        let data;
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          throw new Error(`Server returned HTTP ${res.status}`);
+        }
+
+        if (!res.ok) throw new Error(data.error || 'Meeting analysis failed.');
+
+        // Update local state immediately if component is still mounted
+        setMeetings(prev =>
+          prev.map(m =>
+            m.id === jobPayload.meetingId
+              ? {
+                  ...m,
+                  title: data.suggestedTitle || m.title,
+                  status: 'completed',
+                  summary: data.summary || '',
+                  action_items: data.actionItems || [],
+                  transcript: data.transcript || '',
+                  audio_url: null,
+                  storage_path: null
+                }
+              : m
+          )
+        );
+      } catch (err) {
+        setMeetings(prev =>
+          prev.map(m =>
+            m.id === jobPayload.meetingId
+              ? {
+                  ...m,
+                  status: 'failed',
+                  summary: `⚠️ Processing error: ${err.message}`
+                }
+              : m
+          )
+        );
+      }
+    })();
+  };
+
+  const uploadAndQueueBackgroundAnalysis = async (file, durationSec = 0) => {
     if (!file) return;
-    setIsProcessing(true);
-    setProcessingStage('Uploading compressed audio...');
+    setIsUploadingAudio(true);
 
     const ext = (file.name?.split('.').pop() || 'webm').toLowerCase();
     const storagePath = `meeting-audio/mtg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}.${ext}`;
+    const snapTitle = meetingTitleInput.trim();
+    const snapCreator = currentUserName || 'Team Member';
 
     try {
+      // 1. Upload audio to Supabase Storage
       const { error: upErr } = await supabase.storage
         .from('task-proofs')
         .upload(storagePath, file, { contentType: file.type || 'audio/webm' });
@@ -346,84 +433,84 @@ export default function ToolsHub({
       const { data: pubData } = supabase.storage.from('task-proofs').getPublicUrl(storagePath);
       const audioUrl = pubData?.publicUrl;
 
-      setProcessingStage('Gemini is listening, summarizing & extracting action items...');
+      // 2. Immediately save a "processing" record in Supabase so progress is never lost
+      const draftTitle =
+        snapTitle ||
+        `Meeting Recording (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
 
-      const payload = {
-        audioUrl,
-        mimeType: file.type || 'audio/webm',
-        storagePath,
-        meetingTitle: meetingTitleInput.trim(),
-        teamMembers: teamMembers.map(m => m.name),
-        companies: masterCompanyList,
-        todayDate: formatDateKey(new Date())
-      };
-
-      let res;
-      try {
-        res = await fetch(`${API_BASE_URL}/api/meeting-notes`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        if (res.status === 404) throw new Error('Primary endpoint 404');
-      } catch {
-        res = await fetch('/api/meeting-notes', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-      }
-
-      const rawText = await res.text();
-      let data;
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        throw new Error(`Server returned HTTP ${res.status}: ${rawText.slice(0, 140)}`);
-      }
-
-      if (!res.ok) throw new Error(data.error || 'Meeting analysis failed.');
-
-      const formattedActions = (data.actionItems || []).map((a, idx) => ({
-        id: `act-${Date.now()}-${idx}`,
-        title: a.title || '',
-        description: a.description || '',
-        suggested_assignee: a.suggested_assignee || '',
-        suggested_company: a.suggested_company || '',
-        priority: a.priority === 'High' ? 'High' : 'Standard',
-        suggested_date: a.suggested_date || formatDateKey(new Date()),
-        created: false
-      }));
-
-      // Normalize speaker turns with blank lines before saving
-      const cleanTranscript = parseTranscriptTurns(data.transcript || '')
-        .map(t => (t.speaker ? `${t.speaker}: ${t.text}` : t.text))
-        .join('\n\n');
-
-      const newMeetingRecord = {
+      const pendingRecord = {
         id: `mtg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        title: meetingTitleInput.trim() || data.suggestedTitle || 'Meeting Notes',
-        created_by: currentUserName || 'Team Member',
+        title: draftTitle,
+        created_by: snapCreator,
         duration_seconds: durationSec,
-        summary: data.summary || '',
-        action_items: formattedActions,
-        transcript: cleanTranscript
+        status: 'processing',
+        summary: '⏳ Gemini is transcribing and summarizing this meeting in the background. You can safely switch tabs or leave this page—you will be notified when it finishes.',
+        action_items: [],
+        transcript: '',
+        audio_url: audioUrl,
+        storage_path: storagePath
       };
 
-      const { error: dbErr } = await supabase.from('meeting_notes').insert(newMeetingRecord);
+      const { error: dbErr } = await supabase.from('meeting_notes').insert(pendingRecord);
       if (dbErr) throw new Error(`Database save failed: ${dbErr.message}`);
 
       setMeetingTitleInput('');
       setElapsedSeconds(0);
-      setMeetings(prev => [newMeetingRecord, ...prev]);
-      setSelectedMeetingId(newMeetingRecord.id);
+      setMeetings(prev => [pendingRecord, ...prev]);
+      setSelectedMeetingId(pendingRecord.id);
+
+      // 3. Fire non-blocking background Gemini job
+      triggerBackgroundGeminiJob({
+        meetingId: pendingRecord.id,
+        createdBy: snapCreator,
+        audioUrl,
+        mimeType: file.type || 'audio/webm',
+        storagePath,
+        meetingTitle: snapTitle,
+        teamMembers: teamMembers.map(m => m.name),
+        companies: masterCompanyList,
+        todayDate: formatDateKey(new Date())
+      });
     } catch (err) {
-      alert(`Meeting Note Taker Error: ${err.message}`);
+      alert(`Meeting Upload Error: ${err.message}`);
     } finally {
-      setIsProcessing(false);
-      setProcessingStage('');
+      setIsUploadingAudio(false);
       if (audioInputRef.current) audioInputRef.current.value = '';
     }
+  };
+
+  const handleRetryMeetingAnalysis = async (mtg) => {
+    if (!mtg.audio_url) {
+      return alert('The temporary audio file for this meeting was already cleaned up.');
+    }
+
+    await supabase
+      .from('meeting_notes')
+      .update({
+        status: 'processing',
+        summary: '⏳ Retrying Gemini analysis in the background...'
+      })
+      .eq('id', mtg.id);
+
+    setMeetings(prev =>
+      prev.map(m =>
+        m.id === mtg.id
+          ? { ...m, status: 'processing', summary: '⏳ Retrying Gemini analysis in the background...' }
+          : m
+      )
+    );
+
+    triggerBackgroundGeminiJob({
+      meetingId: mtg.id,
+      createdBy: mtg.created_by || currentUserName,
+      audioUrl: mtg.audio_url,
+      mimeType: 'audio/webm',
+      storagePath: mtg.storage_path || '',
+      meetingTitle: mtg.title,
+      teamMembers: teamMembers.map(m => m.name),
+      companies: masterCompanyList,
+      todayDate: formatDateKey(new Date())
+    });
   };
 
   const handleUpdateEditableItem = (id, field, value) => {
@@ -566,6 +653,9 @@ export default function ToolsHub({
 
   const handleDeleteMeeting = async (meeting) => {
     if (!window.confirm(`Delete meeting notes "${meeting.title}"?`)) return;
+    if (meeting.storage_path) {
+      supabase.storage.from('task-proofs').remove([meeting.storage_path]).catch(() => {});
+    }
     await supabase.from('meeting_notes').delete().eq('id', meeting.id);
     const remaining = meetings.filter(m => m.id !== meeting.id);
     setMeetings(remaining);
@@ -649,13 +739,12 @@ export default function ToolsHub({
                 type="text"
                 value={meetingTitleInput}
                 onChange={(e) => setMeetingTitleInput(e.target.value)}
-                disabled={isProcessing}
+                disabled={isUploadingAudio}
                 placeholder="Meeting Title (optional — AI can name it)"
                 className="w-full p-2 text-xs border border-gray-300 rounded bg-gray-50 focus:bg-white focus:outline-none"
               />
 
-              {/* CAPTURE SOURCE SELECTOR (IN-PERSON MIC VS GOOGLE MEET TAB AUDIO) */}
-              {!isRecording && !isProcessing && (
+              {!isRecording && !isUploadingAudio && (
                 <div className="grid grid-cols-2 gap-1.5 bg-gray-100 p-1 rounded-lg border border-gray-200 text-[11px] font-bold">
                   <button
                     type="button"
@@ -682,18 +771,18 @@ export default function ToolsHub({
                 </div>
               )}
 
-              {!isRecording && !isProcessing && captureMode === 'meet' && (
+              {!isRecording && !isUploadingAudio && captureMode === 'meet' && (
                 <p className="text-[11px] text-blue-900 bg-blue-50 border border-blue-200 rounded p-2 leading-snug">
                   Select your <strong>Google Meet browser tab</strong> when prompted and turn ON <strong>"Also share tab audio"</strong> so Tasky captures both your mic and everyone on the call.
                 </p>
               )}
 
-              {isProcessing ? (
-                <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 text-center flex flex-col items-center gap-2">
-                  <span className="text-2xl animate-pulse">✨</span>
-                  <span className="text-xs font-bold text-blue-950">{processingStage}</span>
+              {isUploadingAudio ? (
+                <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 text-center flex flex-col items-center gap-1.5">
+                  <span className="text-2xl animate-pulse">☁️</span>
+                  <span className="text-xs font-bold text-blue-950">Saving audio & queuing background AI...</span>
                   <span className="text-[10px] text-blue-700">
-                    Audio is automatically deleted from storage once analysis finishes.
+                    Takes just a moment—once saved, you can leave this tab while Gemini summarizes.
                   </span>
                 </div>
               ) : !isRecording ? (
@@ -715,7 +804,7 @@ export default function ToolsHub({
                     onDrop={(e) => {
                       e.preventDefault();
                       setIsDraggingAudio(false);
-                      if (e.dataTransfer.files?.[0]) processAudioFile(e.dataTransfer.files[0], 0);
+                      if (e.dataTransfer.files?.[0]) uploadAndQueueBackgroundAnalysis(e.dataTransfer.files[0], 0);
                     }}
                     onClick={() => audioInputRef.current?.click()}
                     className={`p-3 rounded-lg border-2 border-dashed cursor-pointer text-center transition ${
@@ -730,14 +819,14 @@ export default function ToolsHub({
                       accept="audio/*,.m4a,.mp3,.wav,.webm,.ogg"
                       className="hidden"
                       onChange={(e) => {
-                        if (e.target.files?.[0]) processAudioFile(e.target.files[0], 0);
+                        if (e.target.files?.[0]) uploadAndQueueBackgroundAnalysis(e.target.files[0], 0);
                       }}
                     />
                     <span className="text-xs font-bold text-gray-700 block">
                       📁 Or drop / upload a recording
                     </span>
                     <span className="text-[10px] text-gray-500">
-                      Supports Voice Memos (.m4a), .mp3, .wav, .webm
+                      Supports 1hr+ Voice Memos (.m4a), .mp3, .wav, .webm
                     </span>
                   </div>
                 </div>
@@ -783,6 +872,14 @@ export default function ToolsHub({
                 <h3 className="font-bold text-xs uppercase tracking-wider text-gray-500">
                   Saved Meetings ({meetings.length})
                 </h3>
+                <button
+                  type="button"
+                  onClick={fetchMeetings}
+                  className="text-[10px] font-bold text-blue-600 hover:underline"
+                  title="Refresh list"
+                >
+                  ↻ Refresh
+                </button>
               </div>
 
               {isLoadingMeetings ? (
@@ -798,6 +895,7 @@ export default function ToolsHub({
                   const dateLabel = mtg.created_at
                     ? new Date(mtg.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
                     : '';
+                  const mtgStatus = mtg.status || 'completed';
 
                   return (
                     <div
@@ -825,10 +923,16 @@ export default function ToolsHub({
                       </div>
                       <div className="flex items-center justify-between text-[10px] text-gray-500">
                         <span>{dateLabel} • {mtg.created_by}</span>
-                        <span className="font-bold text-[#5B7049]">
-                          {actionsCount} item{actionsCount === 1 ? '' : 's'}
-                          {mtg.duration_seconds > 0 ? ` • ${formatSeconds(mtg.duration_seconds)}` : ''}
-                        </span>
+                        {mtgStatus === 'processing' ? (
+                          <span className="font-bold text-blue-700 animate-pulse">⏳ Processing...</span>
+                        ) : mtgStatus === 'failed' ? (
+                          <span className="font-bold text-red-600">⚠️ Failed</span>
+                        ) : (
+                          <span className="font-bold text-[#5B7049]">
+                            {actionsCount} item{actionsCount === 1 ? '' : 's'}
+                            {mtg.duration_seconds > 0 ? ` • ${formatSeconds(mtg.duration_seconds)}` : ''}
+                          </span>
+                        )}
                       </div>
                     </div>
                   );
@@ -844,8 +948,42 @@ export default function ToolsHub({
                 <span className="text-4xl">🎙️</span>
                 <h3 className="font-serif font-bold text-lg text-gray-700">Gemini Meeting Note Taker</h3>
                 <p className="text-xs max-w-md text-gray-500">
-                  Record an in-person meeting, capture a Google Meet tab, or upload a voice memo. Gemini will summarize the discussion, extract editable action items ready to push onto your Tasky board, and keep the speaker-separated transcript tucked away in its own tab.
+                  Record an in-person meeting, capture a Google Meet tab, or upload a voice memo. Once uploaded, Gemini processes it in the background so you can keep working and get notified when it's done.
                 </p>
+              </div>
+            ) : selectedMeeting.status === 'processing' ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-center gap-3 py-12">
+                <span className="text-4xl animate-pulse">✨</span>
+                <h3 className="font-serif font-bold text-xl text-gray-900">{selectedMeeting.title}</h3>
+                <p className="text-xs max-w-md text-blue-900 bg-blue-50 border border-blue-200 rounded-lg p-3 leading-relaxed">
+                  <strong>Your recording is safely saved.</strong> Gemini is listening, writing the summary, and extracting action items in the background. You can safely switch to your Task Board or close this tab—you'll receive an alert (and Slack DM) as soon as it finishes.
+                </p>
+                {selectedMeeting.audio_url && (
+                  <button
+                    type="button"
+                    onClick={() => handleRetryMeetingAnalysis(selectedMeeting)}
+                    className="text-[11px] font-bold text-gray-500 hover:text-gray-800 underline mt-2"
+                  >
+                    Taking too long? Click to re-trigger AI analysis
+                  </button>
+                )}
+              </div>
+            ) : selectedMeeting.status === 'failed' ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-center gap-3 py-12">
+                <span className="text-4xl">⚠️</span>
+                <h3 className="font-serif font-bold text-xl text-gray-900">{selectedMeeting.title}</h3>
+                <p className="text-xs max-w-md text-red-900 bg-red-50 border border-red-200 rounded-lg p-3">
+                  {selectedMeeting.summary || 'Gemini could not finish analyzing this recording.'}
+                </p>
+                {selectedMeeting.audio_url && (
+                  <button
+                    type="button"
+                    onClick={() => handleRetryMeetingAnalysis(selectedMeeting)}
+                    className="bg-[#333333] hover:bg-black text-white px-5 py-2.5 rounded-lg text-xs font-bold shadow-sm transition"
+                  >
+                    🔄 Retry AI Analysis (Audio Saved)
+                  </button>
+                )}
               </div>
             ) : (
               <>

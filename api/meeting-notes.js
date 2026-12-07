@@ -1,7 +1,99 @@
 // api/meeting-notes.js
 import { createClient } from '@supabase/supabase-js';
+import webpush from 'web-push';
 
-export const maxDuration = 60;
+export const maxDuration = 300;
+
+const VAPID_PUBLIC_KEY =
+  process.env.VAPID_PUBLIC_KEY ||
+  process.env.VITE_VAPID_PUBLIC_KEY ||
+  'BHwkF10ChvQHdkA8haU2qwiLokceGAgQeWqmyE-3R0ZiygmKWXv50YVjCI3TauwJ5OyS47iUsz0wotPEPV8gH_8';
+
+const VAPID_PRIVATE_KEY = process.env.VAPID_PRIVATE_KEY;
+const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:admin@tasky.app';
+
+if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
+  webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
+}
+
+function formatSpeakerTurns(rawText) {
+  if (!rawText || !rawText.trim()) return '';
+  const normalized = rawText
+    .replace(/\r\n/g, '\n')
+    .replace(/\s+(?=(?:Speaker\s+\d+|[A-Z][a-zA-Z0-9 .'-]{1,24}):\s)/g, '\n\n');
+
+  return normalized
+    .split(/\n+/)
+    .map(l => l.trim())
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+async function notifyMeetingReady(supabase, targetName, meetingTitle, actionCount, isError = false, errorMsg = '') {
+  if (!supabase || !targetName) return;
+
+  const bellText = isError
+    ? `⚠️ Meeting Notes Failed ("${meetingTitle}"): ${errorMsg}. Open Tools → Meeting Note Taker to retry.`
+    : `🎙️ Meeting Notes Ready: "${meetingTitle}" (${actionCount} action item${actionCount === 1 ? '' : 's'} extracted)`;
+
+  await supabase
+    .from('notifications')
+    .insert({
+      text: bellText,
+      type: isError ? 'deadline' : 'new_task',
+      target_type: 'userName',
+      target_value: targetName,
+      read: false
+    })
+    .catch(() => {});
+
+  const { data: profile } = await supabase
+    .from('profiles')
+    .select('slack_user_id, push_subscription, push_subscriptions')
+    .eq('name', targetName)
+    .single();
+
+  if (!profile) return;
+
+  const slackToken = process.env.SLACK_BOT_TOKEN;
+  const slackUserId = (profile.slack_user_id || '').trim();
+  if (slackToken && slackUserId) {
+    await fetch('https://slack.com/api/chat.postMessage', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        Authorization: `Bearer ${slackToken}`
+      },
+      body: JSON.stringify({
+        channel: slackUserId,
+        text: bellText
+      })
+    }).catch(() => {});
+  }
+
+  if (VAPID_PRIVATE_KEY) {
+    const subsMap = new Map();
+    if (Array.isArray(profile.push_subscriptions)) {
+      profile.push_subscriptions.forEach(s => {
+        if (s?.endpoint) subsMap.set(s.endpoint, s);
+      });
+    }
+    if (profile.push_subscription?.endpoint && !subsMap.has(profile.push_subscription.endpoint)) {
+      subsMap.set(profile.push_subscription.endpoint, profile.push_subscription);
+    }
+
+    const payload = JSON.stringify({
+      title: isError ? '⚠️ Meeting Notes Failed' : '🎙️ Meeting Notes Ready',
+      body: bellText,
+      message: bellText,
+      url: '/'
+    });
+
+    await Promise.allSettled(
+      Array.from(subsMap.values()).map(sub => webpush.sendNotification(sub, payload, { TTL: 14400 }))
+    );
+  }
+}
 
 async function uploadToGeminiFilesApi(audioBuffer, mimeType, displayName, geminiKey) {
   const initRes = await fetch(
@@ -40,7 +132,7 @@ async function uploadToGeminiFilesApi(audioBuffer, mimeType, displayName, gemini
   }
 
   let fileMeta = uploadJson.file;
-  for (let i = 0; i < 15 && fileMeta.state === 'PROCESSING'; i++) {
+  for (let i = 0; i < 20 && fileMeta.state === 'PROCESSING'; i++) {
     await new Promise(r => setTimeout(r, 1500));
     const pollRes = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/${fileMeta.name}?key=${geminiKey}`
@@ -79,6 +171,8 @@ export default async function handler(req, res) {
   const supabase = supabaseUrl && supabaseKey ? createClient(supabaseUrl, supabaseKey) : null;
 
   const {
+    meetingId = '',
+    createdBy = '',
     audioUrl,
     mimeType = 'audio/webm',
     storagePath = '',
@@ -93,6 +187,7 @@ export default async function handler(req, res) {
   }
 
   let uploadedGeminiFile = null;
+  let succeeded = false;
 
   try {
     const audioRes = await fetch(audioUrl);
@@ -104,7 +199,8 @@ export default async function handler(req, res) {
     const cleanMime = (mimeType || audioRes.headers.get('content-type') || 'audio/webm').split(';')[0].trim();
 
     let audioPart;
-    if (rawBuffer.byteLength > 15 * 1024 * 1024) {
+    // Inline supports up to ~19MB (~100 mins at 24kbps), skipping Files API latency for almost all meetings
+    if (rawBuffer.byteLength > 19 * 1024 * 1024) {
       uploadedGeminiFile = await uploadToGeminiFilesApi(
         rawBuffer,
         cleanMime,
@@ -190,7 +286,7 @@ Never put multiple speakers on the same line or paragraph. Use actual speaker na
       }
     };
 
-    const models = ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+    const models = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
     let geminiData = null;
     let lastError = '';
     let lastStatus = 500;
@@ -219,23 +315,81 @@ Never put multiple speakers on the same line or paragraph. Use actual speaker na
     }
 
     if (!geminiData) {
-      return res.status(lastStatus === 429 ? 429 : 503).json({
-        error: lastError || 'Gemini meeting analysis failed. Please try again.'
-      });
+      throw new Error(lastError || 'Gemini meeting analysis failed. Please try again.');
     }
 
     const rawText = geminiData.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
     const parsed = JSON.parse(rawText);
 
+    const finalTitle = meetingTitle.trim() || parsed.suggested_title || 'Meeting Notes';
+    const finalSummary = parsed.summary || '';
+    const finalTranscript = formatSpeakerTurns(parsed.transcript || '');
+    const formattedActions = (Array.isArray(parsed.action_items) ? parsed.action_items : []).map((a, idx) => ({
+      id: `act-${Date.now()}-${idx}`,
+      title: a.title || '',
+      description: a.description || '',
+      suggested_assignee: a.suggested_assignee || '',
+      suggested_company: a.suggested_company || '',
+      priority: a.priority === 'High' ? 'High' : 'Standard',
+      suggested_date: a.suggested_date || todayDate,
+      created: false
+    }));
+
+    // Persist directly to Supabase so completion succeeds even if user closed/switched tabs
+    if (supabase && meetingId) {
+      await supabase
+        .from('meeting_notes')
+        .update({
+          title: finalTitle,
+          status: 'completed',
+          summary: finalSummary,
+          action_items: formattedActions,
+          transcript: finalTranscript,
+          audio_url: null,
+          storage_path: null
+        })
+        .eq('id', meetingId);
+    }
+
+    succeeded = true;
+
+    if (createdBy) {
+      await notifyMeetingReady(supabase, createdBy, finalTitle, formattedActions.length, false);
+    }
+
     return res.status(200).json({
       success: true,
-      suggestedTitle: parsed.suggested_title || meetingTitle || 'Meeting Notes',
-      summary: parsed.summary || '',
-      actionItems: Array.isArray(parsed.action_items) ? parsed.action_items : [],
-      transcript: parsed.transcript || ''
+      suggestedTitle: finalTitle,
+      summary: finalSummary,
+      actionItems: formattedActions,
+      transcript: finalTranscript
     });
   } catch (err) {
     console.error('Meeting Notes API Error:', err);
+
+    // Mark record as failed in DB while keeping audio_url so user can retry without losing the recording
+    if (supabase && meetingId) {
+      await supabase
+        .from('meeting_notes')
+        .update({
+          status: 'failed',
+          summary: `⚠️ Processing error: ${err.message}`
+        })
+        .eq('id', meetingId)
+        .catch(() => {});
+    }
+
+    if (createdBy) {
+      await notifyMeetingReady(
+        supabase,
+        createdBy,
+        meetingTitle || 'Meeting Recording',
+        0,
+        true,
+        err.message
+      );
+    }
+
     return res.status(500).json({ error: err.message });
   } finally {
     if (uploadedGeminiFile?.name) {
@@ -243,7 +397,8 @@ Never put multiple speakers on the same line or paragraph. Use actual speaker na
         method: 'DELETE'
       }).catch(() => {});
     }
-    if (supabase && storagePath) {
+    // Only delete Storage audio if Gemini succeeded; keep it on failure so Retry works!
+    if (succeeded && supabase && storagePath) {
       supabase.storage.from('task-proofs').remove([storagePath]).catch(() => {});
     }
   }
