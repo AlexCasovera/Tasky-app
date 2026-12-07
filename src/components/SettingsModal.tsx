@@ -53,7 +53,9 @@ export default function SettingsModal({
   hideInventoryBtn,
   setHideInventoryBtn,
   hideSupplyBtn,
-  setHideSupplyBtn
+  setHideSupplyBtn,
+  hideToolsBtn,
+  setHideToolsBtn
 }) {
   if (!isSettingsOpen) return null;
 
@@ -147,6 +149,15 @@ export default function SettingsModal({
                       className="accent-[#A9B1A6]"
                     />
                     Supply Sheet Button
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={!hideToolsBtn}
+                      onChange={(e) => setHideToolsBtn(!e.target.checked)}
+                      className="accent-[#A9B1A6]"
+                    />
+                    Tools Button
                   </label>
                 </div>
 

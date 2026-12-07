@@ -30,12 +30,16 @@ export default function TeamGovernanceSection({
   const [memberSupplyAccess, setMemberSupplyAccess] = useState(false);
   const [memberSupplyCompanies, setMemberSupplyCompanies] = useState([]);
   const [memberAllowInProgress, setMemberAllowInProgress] = useState(false);
+  const [memberMeetingNotesAccess, setMemberMeetingNotesAccess] = useState(false);
+  const [memberReceiptScannerAccess, setMemberReceiptScannerAccess] = useState(false);
 
   const handleOpenEditMemberCustom = (member) => {
     handleOpenEditMember(member);
     setMemberInventoryAccess(Boolean(member.inventoryAccess));
     setMemberSupplyAccess(Boolean(member.supplySheetAccess));
     setMemberAllowInProgress(Boolean(member.allowInProgress || member.allow_in_progress));
+    setMemberMeetingNotesAccess(Boolean(member.meetingNotesAccess || member.meeting_notes_access));
+    setMemberReceiptScannerAccess(Boolean(member.receiptScannerAccess || member.receipt_scanner_access));
     const rawComps = member.supplySheetCompanies || [];
     setMemberSupplyCompanies(Array.isArray(rawComps) ? rawComps : JSON.parse(rawComps || '[]'));
   };
@@ -45,6 +49,8 @@ export default function TeamGovernanceSection({
     setMemberInventoryAccess(false);
     setMemberSupplyAccess(false);
     setMemberAllowInProgress(false);
+    setMemberMeetingNotesAccess(false);
+    setMemberReceiptScannerAccess(false);
     setMemberSupplyCompanies([]);
   };
 
@@ -70,7 +76,9 @@ export default function TeamGovernanceSection({
       inventory_access: memberInventoryAccess,
       supply_sheet_access: memberSupplyAccess,
       supply_sheet_companies: memberSupplyCompanies,
-      allow_in_progress: memberAllowInProgress
+      allow_in_progress: memberAllowInProgress,
+      meeting_notes_access: memberMeetingNotesAccess,
+      receipt_scanner_access: memberReceiptScannerAccess
     };
 
     if (editingMemberId) {
@@ -100,7 +108,9 @@ export default function TeamGovernanceSection({
         inventoryAccess: Boolean(p.inventory_access),
         supplySheetAccess: Boolean(p.supply_sheet_access),
         supplySheetCompanies: p.supply_sheet_companies || [],
-        allowInProgress: Boolean(p.allow_in_progress)
+        allowInProgress: Boolean(p.allow_in_progress),
+        meetingNotesAccess: Boolean(p.meeting_notes_access),
+        receiptScannerAccess: Boolean(p.receipt_scanner_access)
       })));
     }
 
@@ -142,6 +152,16 @@ export default function TeamGovernanceSection({
                     {member.supplySheetAccess && (
                       <span className="text-[9px] font-bold bg-emerald-100 text-emerald-800 px-1 py-0.2 rounded uppercase">
                         🧴 Supply Sheet
+                      </span>
+                    )}
+                    {member.meetingNotesAccess && (
+                      <span className="text-[9px] font-bold bg-purple-100 text-purple-900 px-1 py-0.2 rounded uppercase">
+                        🎙️ Meeting Notes
+                      </span>
+                    )}
+                    {member.receiptScannerAccess && (
+                      <span className="text-[9px] font-bold bg-teal-100 text-teal-900 px-1 py-0.2 rounded uppercase">
+                        🧾 Receipts
                       </span>
                     )}
                   </div>
@@ -263,6 +283,26 @@ export default function TeamGovernanceSection({
               className="accent-amber-600 w-3.5 h-3.5 cursor-pointer"
             />
             <span className="font-bold">Allow "In Progress" & EOD Carryover Status</span>
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={memberMeetingNotesAccess}
+              onChange={(e) => setMemberMeetingNotesAccess(e.target.checked)}
+              className="accent-purple-600 w-3.5 h-3.5 cursor-pointer"
+            />
+            <span className="font-bold">Grant Access to Tools: 🎙️ AI Meeting Note Taker</span>
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={memberReceiptScannerAccess}
+              onChange={(e) => setMemberReceiptScannerAccess(e.target.checked)}
+              className="accent-teal-600 w-3.5 h-3.5 cursor-pointer"
+            />
+            <span className="font-bold">Grant Access to Tools: 🧾 Receipt-to-Slack Scanner</span>
           </label>
 
           <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">

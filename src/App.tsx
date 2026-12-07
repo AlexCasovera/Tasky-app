@@ -41,6 +41,7 @@ import DashboardTrays from './components/DashboardTrays';
 import ListAndCompletedViews from './components/ListAndCompletedViews';
 import InventoryDashboard from './components/InventoryDashboard';
 import SupplyRequestModal from './components/SupplyRequestModal';
+import ToolsHub from './components/ToolsHub';
 
 const generateTaskId = () =>
   `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
@@ -105,6 +106,11 @@ export default function App() {
   const [hiddenMembers, setHiddenMembers] = useState(() => JSON.parse(localStorage.getItem('hiddenMembers') || '[]'));
   const [hideInventoryBtn, setHideInventoryBtn] = useState(() => JSON.parse(localStorage.getItem('hideInventoryBtn') || 'false'));
   const [hideSupplyBtn, setHideSupplyBtn] = useState(() => JSON.parse(localStorage.getItem('hideSupplyBtn') || 'false'));
+  const [hideToolsBtn, setHideToolsBtn] = useState(() => JSON.parse(localStorage.getItem('hideToolsBtn') || 'false'));
+
+useEffect(() => {
+  localStorage.setItem('hideToolsBtn', JSON.stringify(hideToolsBtn));
+}, [hideToolsBtn]);
 
   useEffect(() => {
     localStorage.setItem('hiddenCompanies', JSON.stringify(hiddenCompanies));
@@ -156,7 +162,9 @@ export default function App() {
           inventoryAccess: Boolean(p.inventory_access),
           supplySheetAccess: Boolean(p.supply_sheet_access),
           supplySheetCompanies: p.supply_sheet_companies || [],
-          allowInProgress: Boolean(p.allow_in_progress)
+          allowInProgress: Boolean(p.allow_in_progress),
+          meetingNotesAccess: Boolean(p.meeting_notes_access),
+          receiptScannerAccess: Boolean(p.receipt_scanner_access)
         }));
         setTeamMembers(mappedMembers);
         if (activeEmployeeFilters.length === 0) setActiveEmployeeFilters(mappedMembers.map(m => m.name));
@@ -182,7 +190,9 @@ export default function App() {
             inventoryAccess: Boolean(myProfile.inventory_access),
             supplySheetAccess: Boolean(myProfile.supply_sheet_access),
             supplySheetCompanies: myProfile.supply_sheet_companies || [],
-            allowInProgress: Boolean(myProfile.allow_in_progress)
+            allowInProgress: Boolean(myProfile.allow_in_progress),
+            meetingNotesAccess: Boolean(myProfile.meeting_notes_access),
+            receiptScannerAccess: Boolean(myProfile.receipt_scanner_access)
           });
         }
       }
@@ -2438,10 +2448,11 @@ export default function App() {
           onOpenSupplySheet={() => setIsSupplyModalOpen(true)}
           hideInventoryBtn={hideInventoryBtn}
           hideSupplyBtn={hideSupplyBtn}
+          hideToolsBtn={hideToolsBtn}
         />
 
-        {/* TEAM MEMBER & COMPANY FILTER BAR */}
-        {currentView !== 'inventory' && (
+      {/* TEAM MEMBER & COMPANY FILTER BAR */}
+        {currentView !== 'inventory' && currentView !== 'tools' && (
           <FilterBar 
             currentView={currentView}
             masterCompanyList={masterCompanyList}
@@ -2459,7 +2470,7 @@ export default function App() {
         )}
 
         {/* ADMIN-ONLY TODAY'S QUICK VIEW STRIP */}
-        {userRole === 'admin' && currentView !== 'inventory' && currentView !== 'create' && (() => {
+        {userRole === 'admin' && currentView !== 'inventory' && currentView !== 'tools' && currentView !== 'create' && (() => {
           const todayStr = formatDateKey(new Date());
           const todayDayName = daysOfWeek[new Date().getDay()];
           const todaysTasks = visibleTasks.filter(t =>
@@ -2506,7 +2517,7 @@ export default function App() {
         })()}
 
         {/* GLOBAL PENDING REQUESTS BANNER */}
-        {currentView !== 'inventory' && (() => {
+        {currentView !== 'inventory' && currentView !== 'tools' && (() => {
           const managedCompanies = (companiesData || [])
             .filter(c => c.inventory_manager === currentUserName)
             .map(c => c.name);
@@ -2535,7 +2546,7 @@ export default function App() {
         })()}
 
         {/* CONDITIONAL DASHBOARD TRAYS */}
-        {currentView !== 'inventory' && (
+        {currentView !== 'inventory' && currentView !== 'tools' && (
           <DashboardTrays 
             userRole={userRole}
             currentView={currentView}
@@ -2677,6 +2688,21 @@ export default function App() {
           />
         )}
 
+{/* TOOLS HUB VIEW */}
+        {currentView === 'tools' && (
+          <ToolsHub
+            userRole={userRole}
+            currentProfile={currentProfile}
+            currentUserName={currentUserName}
+            teamMembers={teamMembers}
+            masterCompanyList={masterCompanyList}
+            companiesData={companiesData}
+            setTasks={setTasks}
+            dispatchNotification={dispatchNotification}
+            formatDateKey={formatDateKey}
+          />
+        )}
+
         {/* TASK BUILDER VIEW */}
         {currentView === 'create' && (
           <TaskBuilder 
@@ -2802,6 +2828,7 @@ export default function App() {
           setHideInventoryBtn={setHideInventoryBtn}
           hideSupplyBtn={hideSupplyBtn}
           setHideSupplyBtn={setHideSupplyBtn}
+          hideToolsBtn={hideToolsBtn} setHideToolsBtn={setHideToolsBtn}
         />
 
         {/* GLOBAL SUPPLY REQUEST MODAL */}

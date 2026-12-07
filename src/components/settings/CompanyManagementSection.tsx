@@ -1,5 +1,6 @@
 // src/components/settings/CompanyManagementSection.tsx
 // @ts-nocheck
+import { useState } from 'react';
 import { supabase } from '../../supabaseClient';
 
 export default function CompanyManagementSection({
@@ -18,6 +19,9 @@ export default function CompanyManagementSection({
   setEditingCompany,
   handleDeleteCompany
 }) {
+  const [savingChannelComp, setSavingChannelComp] = useState(null);
+  const [savedChannelMsg, setSavedChannelMsg] = useState({});
+
   const toggleCompanyInventory = async (companyName, currentStatus) => {
     const newStatus = !currentStatus;
 
@@ -70,6 +74,25 @@ export default function CompanyManagementSection({
     if (error) alert(`Error saving inventory manager: ${error.message}`);
   };
 
+  const handleSaveReceiptsChannel = async (companyName, channelId) => {
+    setSavingChannelComp(companyName);
+    const cleanId = (channelId || '').trim();
+    const { error } = await supabase
+      .from('companies')
+      .update({ receipts_slack_channel_id: cleanId || null })
+      .eq('name', companyName);
+
+    if (error) {
+      alert(`Error saving Receipts Slack Channel ID: ${error.message}`);
+    } else {
+      setSavedChannelMsg(prev => ({ ...prev, [companyName]: '✓ Saved' }));
+      setTimeout(() => {
+        setSavedChannelMsg(prev => ({ ...prev, [companyName]: '' }));
+      }, 2500);
+    }
+    setSavingChannelComp(null);
+  };
+
   return (
     <div className="bg-white p-4 rounded-lg border border-gray-200 flex flex-col gap-3 mt-2">
       <h4 className="font-bold text-xs uppercase tracking-wider text-gray-700 border-b pb-1">Company Management & Inventory</h4>
@@ -94,6 +117,7 @@ export default function CompanyManagementSection({
           const companyObj = (companiesData || []).find(c => c.name === comp);
           const isInventoryEnabled = Boolean(companyObj?.inventory_enabled);
           const currentManager = companyObj?.inventory_manager || currentUserName || '';
+          const receiptsChannelId = companyObj?.receipts_slack_channel_id || '';
 
           return (
             <div key={comp} className="flex flex-col bg-gray-50 p-2.5 rounded border border-gray-200 text-xs gap-2">
@@ -145,6 +169,47 @@ export default function CompanyManagementSection({
 
               {!editingCompany && (
                 <div className="flex flex-col gap-2 pt-2 border-t border-gray-200/60">
+                  {/* RECEIPTS SLACK CHANNEL ID */}
+                  <div className="flex flex-col gap-1 bg-white p-2 rounded border border-gray-200">
+                    <div className="flex justify-between items-center">
+                      <span className="text-[10px] font-bold text-gray-700 uppercase tracking-wider">
+                        🧾 Receipts Slack Channel ID:
+                      </span>
+                      {savedChannelMsg[comp] ? (
+                        <span className="text-[10px] font-bold text-emerald-700">{savedChannelMsg[comp]}</span>
+                      ) : receiptsChannelId.trim() ? (
+                        <span className="text-[9px] font-bold bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded">✓ Linked</span>
+                      ) : (
+                        <span className="text-[9px] font-bold bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded">Not Set</span>
+                      )}
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={receiptsChannelId}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (typeof setCompaniesData === 'function') {
+                            setCompaniesData(prev =>
+                              prev.map(c => (c.name === comp ? { ...c, receipts_slack_channel_id: val } : c))
+                            );
+                          }
+                        }}
+                        placeholder="e.g. C08XXXXXXXX"
+                        className="flex-1 p-1.5 text-xs font-mono border border-gray-300 rounded bg-gray-50 focus:bg-white focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingChannelComp === comp}
+                        onClick={() => handleSaveReceiptsChannel(comp, receiptsChannelId)}
+                        className="bg-gray-800 hover:bg-black text-white px-2.5 py-1 rounded text-[11px] font-bold transition"
+                      >
+                        {savingChannelComp === comp ? '...' : 'Save'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* INVENTORY MODULE TOGGLE */}
                   <div className="flex justify-between items-center">
                     <span className="text-[11px] text-gray-600 font-semibold">Inventory Module:</span>
                     <button

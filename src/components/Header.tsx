@@ -36,7 +36,8 @@ export default function Header({
   handleOpenCreateView,
   onOpenSupplySheet,
   hideInventoryBtn,
-  hideSupplyBtn
+  hideSupplyBtn,
+  hideToolsBtn
 }) {
   const notifRef = useRef(null);
 
@@ -54,9 +55,13 @@ export default function Header({
   const isAdmin = normalizedRole === 'admin';
   const hasSupplyAccess = isAdmin || Boolean(currentProfile?.supplySheetAccess);
   const hasInventoryAccess = isAdmin || Boolean(currentProfile?.inventoryAccess);
+  const hasToolsAccess = isAdmin || Boolean(currentProfile?.meetingNotesAccess) || Boolean(currentProfile?.receiptScannerAccess);
 
   const showSupplyBtn = hasSupplyAccess && !hideSupplyBtn;
   const showInventoryBtn = hasInventoryAccess && !hideInventoryBtn;
+  const showToolsBtn = hasToolsAccess && !hideToolsBtn;
+
+  const isUtilityView = currentView === 'inventory' || currentView === 'tools';
 
   return (
     <>
@@ -96,7 +101,22 @@ export default function Header({
             </button>
           )}
 
-          {/* SEARCH COMPONENT (Intentionally collapsed for brevity) */}
+          {showToolsBtn && (
+            <button
+              onClick={() => setCurrentView(currentView === 'tools' ? 'list' : 'tools')}
+              className={`px-3 py-1.5 font-bold rounded text-xs transition flex items-center gap-1.5 shrink-0 ${
+                currentView === 'tools'
+                  ? 'bg-[#A9B1A6] text-white shadow-sm ring-1 ring-white/30'
+                  : 'bg-gray-700 hover:bg-gray-600 text-gray-200'
+              }`}
+              title="Tasky Tools (AI Meeting Note Taker)"
+            >
+              <span>🧰</span>
+              <span>{currentView === 'tools' ? '← Task Board' : 'Tools'}</span>
+            </button>
+          )}
+
+          {/* SEARCH COMPONENT */}
           <div className="relative w-full sm:w-80" ref={searchRef}>
             <div className="flex items-center bg-gray-800 rounded border border-gray-700 focus-within:border-[#A9B1A6] px-2.5 py-1">
               <span className="text-gray-400 mr-2 text-xs">🔍</span>
@@ -201,7 +221,7 @@ export default function Header({
             )}
           </div>
 
-          {currentView === 'inventory' && (
+          {isUtilityView && (
             <button 
               onClick={() => { resetMemberForm(); setIsSettingsOpen(true); }}
               className="bg-gray-800 hover:bg-gray-700 text-white p-1.5 rounded border border-gray-700 transition font-bold text-xs shrink-0"
@@ -219,7 +239,7 @@ export default function Header({
         </div>
       </div>
 
-      {currentView !== 'inventory' && (
+      {!isUtilityView && (
         <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 mb-4 border-b border-gray-300 pb-4">
           <div className="flex items-center gap-4">
             <div className="flex items-center gap-1 bg-white border border-gray-300 rounded-lg p-1 shadow-2xs">
