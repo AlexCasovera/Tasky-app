@@ -146,7 +146,12 @@ Listen carefully to the entire meeting recording and return a JSON object with:
    - "suggested_company": Exact name from Known Companies if mentioned or clearly implied, otherwise "" (empty string).
    - "priority": "High" if urgent/time-sensitive, otherwise "Standard".
    - "suggested_date": YYYY-MM-DD deadline if mentioned (relative to ${todayDate}), otherwise "${todayDate}".
-4. "transcript": A clean, accurate verbatim transcript of the entire meeting, separating speakers where distinguishable (e.g., "Speaker 1: ...", "Speaker 2: ..." or actual names if spoken).`;
+4. "transcript": A clean, accurate verbatim transcript of the entire meeting. CRITICAL FORMATTING RULE: Start every single speaker turn on a brand new line separated by a blank line (\\n\\n), like:
+Speaker 1: [what they said]
+
+Speaker 2: [what they said]
+
+Never put multiple speakers on the same line or paragraph. Use actual speaker names if spoken during the meeting, otherwise "Speaker 1:", "Speaker 2:", etc.`;
 
     const requestBody = {
       contents: [
@@ -233,13 +238,11 @@ Listen carefully to the entire meeting recording and return a JSON object with:
     console.error('Meeting Notes API Error:', err);
     return res.status(500).json({ error: err.message });
   } finally {
-    // Clean up temporary audio from Gemini Files API
     if (uploadedGeminiFile?.name) {
       fetch(`https://generativelanguage.googleapis.com/v1beta/${uploadedGeminiFile.name}?key=${geminiKey}`, {
         method: 'DELETE'
       }).catch(() => {});
     }
-    // Clean up temporary audio from Supabase Storage
     if (supabase && storagePath) {
       supabase.storage.from('task-proofs').remove([storagePath]).catch(() => {});
     }

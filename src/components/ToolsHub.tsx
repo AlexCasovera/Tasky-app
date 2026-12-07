@@ -16,6 +16,27 @@ const formatSeconds = (sec) => {
   return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 };
 
+// Splits single-blob transcripts into clean speaker turns
+function parseTranscriptTurns(rawText) {
+  if (!rawText || !rawText.trim()) return [];
+  // Normalize inline "Speaker 1:" or "Name:" patterns onto new lines
+  const normalized = rawText
+    .replace(/\r\n/g, '\n')
+    .replace(/\s+(?=(?:Speaker\s+\d+|[A-Z][a-zA-Z0-9 .'-]{1,24}):\s)/g, '\n\n');
+
+  return normalized
+    .split(/\n+/)
+    .map(line => line.trim())
+    .filter(Boolean)
+    .map(line => {
+      const match = line.match(/^((?:Speaker\s+\d+|[A-Z][a-zA-Z0-9 .'-]{1,24})):\s*(.*)$/s);
+      if (match) {
+        return { speaker: match[1].trim(), text: match[2].trim() };
+      }
+      return { speaker: '', text: line };
+    });
+}
+
 export default function ToolsHub({
   userRole,
   currentProfile,
@@ -34,14 +55,16 @@ export default function ToolsHub({
   const [activeTool, setActiveTool] = useState(() =>
     canUseMeetingNotes ? 'meeting-notes' : 'receipt-scanner'
   );
+
   // Saved Meetings State
   const [meetings, setMeetings] = useState([]);
   const [selectedMeetingId, setSelectedMeetingId] = useState(null);
-  const [detailTab, setDetailTab] = useState('summary'); // 'summary' | 'transcript'
+  const [detailTab, setDetailTab] = useState('summary');
   const [transcriptSearch, setTranscriptSearch] = useState('');
   const [isLoadingMeetings, setIsLoadingMeetings] = useState(true);
 
   // Recorder & Upload State
+  const [captureMode, setCaptureMode] = useState('mic'); // 'mic' | 'meet'
   const [meetingTitleInput, setMeetingTitleInput] = useState('');
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
@@ -56,7 +79,8 @@ export default function ToolsHub({
 
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
-  const streamRef = useRef(null);
+  const streamsRef = useRef([]);
+  const audioCtxRef = useRef(null);
   const wakeLockRef = useRef(null);
   const timerRef = useRef(null);
   const audioInputRef = useRef(null);
@@ -118,21 +142,29 @@ export default function ToolsHub({
     setTranscriptSearch('');
   }, [selectedMeeting?.id]);
 
-  // Cleanup recorder & wake lock on unmount
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-      if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
-      if (wakeLockRef.current) wakeLockRef.current.release().catch(() => {});
-    };
-  }, []);
-
-  const releaseWakeLock = () => {
+  const cleanupMediaResources = () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    streamsRef.current.forEach(s => {
+      try {
+        s.getTracks().forEach(t => t.stop());
+      } catch {
+        // ignore
+      }
+    });
+    streamsRef.current = [];
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
     if (wakeLockRef.current) {
       wakeLockRef.current.release().catch(() => {});
       wakeLockRef.current = null;
     }
   };
+
+  useEffect(() => {
+    return () => cleanupMediaResources();
+  }, []);
 
   const handleStartRecording = async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -140,14 +172,63 @@ export default function ToolsHub({
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
+      let recordStream;
+      const activeStreams = [];
+
+      if (captureMode === 'meet') {
+        if (!navigator.mediaDevices.getDisplayMedia) {
+          return alert('Tab/system audio capture is only supported on desktop Chrome/Edge. Switch to "In-Person Mic" on mobile.');
+        }
+
+        // Capture Google Meet tab audio + user's microphone and mix them together
+        const displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true
+        });
+        activeStreams.push(displayStream);
+
+        const systemAudioTracks = displayStream.getAudioTracks();
+        if (systemAudioTracks.length === 0) {
+          displayStream.getTracks().forEach(t => t.stop());
+          return alert(
+            'No call audio was shared.\n\nPlease click Start again, select your Google Meet tab, and make sure the "Also share tab audio" toggle is turned ON.'
+          );
+        }
+
+        const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        activeStreams.push(micStream);
+
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        const audioCtx = new AudioContextClass();
+        audioCtxRef.current = audioCtx;
+        const dest = audioCtx.createMediaStreamDestination();
+
+        const sysSource = audioCtx.createMediaStreamSource(new MediaStream(systemAudioTracks));
+        const micSource = audioCtx.createMediaStreamSource(micStream);
+        sysSource.connect(dest);
+        micSource.connect(dest);
+
+        // Stop recording automatically if user clicks "Stop sharing" in Chrome's top bar
+        systemAudioTracks[0].onended = () => {
+          if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+            handleStopRecording();
+          }
+        };
+
+        recordStream = dest.stream;
+      } else {
+        const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        activeStreams.push(micStream);
+        recordStream = micStream;
+      }
+
+      streamsRef.current = activeStreams;
 
       if ('wakeLock' in navigator) {
         try {
           wakeLockRef.current = await navigator.wakeLock.request('screen');
         } catch {
-          // Wake lock optional
+          // Optional
         }
       }
 
@@ -160,7 +241,7 @@ export default function ToolsHub({
       const chosenType = preferredTypes.find(t => window.MediaRecorder?.isTypeSupported(t)) || '';
 
       const recorder = new MediaRecorder(
-        stream,
+        recordStream,
         chosenType ? { mimeType: chosenType, audioBitsPerSecond: 32000 } : undefined
       );
 
@@ -174,9 +255,7 @@ export default function ToolsHub({
       };
 
       recorder.onstop = async () => {
-        if (timerRef.current) clearInterval(timerRef.current);
-        stream.getTracks().forEach(t => t.stop());
-        releaseWakeLock();
+        cleanupMediaResources();
 
         const blobType = recorder.mimeType || chosenType || 'audio/webm';
         const audioBlob = new Blob(audioChunksRef.current, { type: blobType });
@@ -201,7 +280,10 @@ export default function ToolsHub({
         });
       }, 1000);
     } catch (err) {
-      alert(`Could not access microphone: ${err.message}`);
+      cleanupMediaResources();
+      if (err.name !== 'NotAllowedError') {
+        alert(`Could not start recording: ${err.message}`);
+      }
     }
   };
 
@@ -239,9 +321,7 @@ export default function ToolsHub({
       rec.onstop = null;
       if (rec.state !== 'inactive') rec.stop();
     }
-    if (timerRef.current) clearInterval(timerRef.current);
-    if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
-    releaseWakeLock();
+    cleanupMediaResources();
     audioChunksRef.current = [];
     setIsRecording(false);
     setIsPaused(false);
@@ -315,14 +395,19 @@ export default function ToolsHub({
         created: false
       }));
 
+      // Normalize speaker turns with blank lines before saving
+      const cleanTranscript = parseTranscriptTurns(data.transcript || '')
+        .map(t => (t.speaker ? `${t.speaker}: ${t.text}` : t.text))
+        .join('\n\n');
+
       const newMeetingRecord = {
         id: `mtg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        title: meetingTitleInput.trim() || data.suggestedTitle || 'In-Person Meeting Notes',
+        title: meetingTitleInput.trim() || data.suggestedTitle || 'Meeting Notes',
         created_by: currentUserName || 'Team Member',
         duration_seconds: durationSec,
         summary: data.summary || '',
         action_items: formattedActions,
-        transcript: data.transcript || ''
+        transcript: cleanTranscript
       };
 
       const { error: dbErr } = await supabase.from('meeting_notes').insert(newMeetingRecord);
@@ -443,10 +528,8 @@ export default function ToolsHub({
         });
       }
 
-      // Update Tasks board immediately
       setTasks(prev => [...newTaskObjects, ...prev]);
 
-      // Mark created items in meeting_notes table so they don't duplicate
       const createdIds = new Set(toCreate.map(i => i.id));
       const updatedEditable = editableItems.map(item =>
         createdIds.has(item.id) ? { ...item, created: true, selected: false } : item
@@ -493,6 +576,16 @@ export default function ToolsHub({
 
   const selectedCount = editableItems.filter(i => i.selected && !i.created && i.title.trim()).length;
 
+  const parsedTranscriptTurns = selectedMeeting
+    ? parseTranscriptTurns(selectedMeeting.transcript || '')
+    : [];
+
+  const filteredTranscriptTurns = transcriptSearch.trim()
+    ? parsedTranscriptTurns.filter(t =>
+        `${t.speaker} ${t.text}`.toLowerCase().includes(transcriptSearch.toLowerCase())
+      )
+    : parsedTranscriptTurns;
+
   return (
     <div className="flex flex-col gap-5 animate-fade-in">
       {/* TOOLS HUB HEADER */}
@@ -535,11 +628,10 @@ export default function ToolsHub({
       </div>
 
       {/* TOOL 1: AI MEETING NOTE TAKER */}
-      {activeTool === 'meeting-notes' && (
+      {activeTool === 'meeting-notes' && canUseMeetingNotes && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* LEFT COLUMN: RECORDER + SAVED MEETINGS LIST */}
           <div className="lg:col-span-4 flex flex-col gap-4">
-            {/* LIVE RECORDER & UPLOAD CARD */}
             <div className="bg-white p-4 rounded-lg border border-gray-200 shadow-xs flex flex-col gap-3">
               <div className="flex items-center justify-between">
                 <h3 className="font-bold text-xs uppercase tracking-wider text-gray-700 flex items-center gap-1.5">
@@ -562,6 +654,40 @@ export default function ToolsHub({
                 className="w-full p-2 text-xs border border-gray-300 rounded bg-gray-50 focus:bg-white focus:outline-none"
               />
 
+              {/* CAPTURE SOURCE SELECTOR (IN-PERSON MIC VS GOOGLE MEET TAB AUDIO) */}
+              {!isRecording && !isProcessing && (
+                <div className="grid grid-cols-2 gap-1.5 bg-gray-100 p-1 rounded-lg border border-gray-200 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setCaptureMode('mic')}
+                    className={`py-1.5 px-2 rounded transition ${
+                      captureMode === 'mic'
+                        ? 'bg-white text-gray-900 shadow-2xs'
+                        : 'text-gray-600 hover:text-gray-900'
+                    }`}
+                  >
+                    🎙️ In-Person Mic
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCaptureMode('meet')}
+                    className={`py-1.5 px-2 rounded transition ${
+                      captureMode === 'meet'
+                        ? 'bg-white text-blue-900 shadow-2xs'
+                        : 'text-gray-600 hover:text-gray-900'
+                    }`}
+                  >
+                    💻 Google Meet / Call
+                  </button>
+                </div>
+              )}
+
+              {!isRecording && !isProcessing && captureMode === 'meet' && (
+                <p className="text-[11px] text-blue-900 bg-blue-50 border border-blue-200 rounded p-2 leading-snug">
+                  Select your <strong>Google Meet browser tab</strong> when prompted and turn ON <strong>"Also share tab audio"</strong> so Tasky captures both your mic and everyone on the call.
+                </p>
+              )}
+
               {isProcessing ? (
                 <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 text-center flex flex-col items-center gap-2">
                   <span className="text-2xl animate-pulse">✨</span>
@@ -578,7 +704,9 @@ export default function ToolsHub({
                     className="w-full bg-[#333333] hover:bg-black text-white py-2.5 px-4 rounded-lg text-xs font-bold shadow-sm transition flex items-center justify-center gap-2"
                   >
                     <span className="w-2.5 h-2.5 rounded-full bg-red-500"></span>
-                    <span>Start In-Person Recording</span>
+                    <span>
+                      {captureMode === 'meet' ? 'Start Google Meet Capture' : 'Start In-Person Recording'}
+                    </span>
                   </button>
 
                   <div
@@ -617,7 +745,9 @@ export default function ToolsHub({
                 <div className="flex flex-col gap-2">
                   <p className="text-[11px] text-gray-500 bg-amber-50 border border-amber-200 rounded p-2">
                     {isPaused
-                      ? '⏸️ Recording paused. Tap Resume to continue or Finish to analyze.'
+                      ? '⏸️ Recording paused. Tap Resume to continue or Stop & Summarize.'
+                      : captureMode === 'meet'
+                      ? '🔴 Capturing Google Meet tab audio + your mic...'
                       : '🔴 Listening... Screen Wake Lock is active so your device stays awake.'}
                   </p>
                   <div className="flex gap-2">
@@ -712,9 +842,9 @@ export default function ToolsHub({
             {!selectedMeeting ? (
               <div className="flex-1 flex flex-col items-center justify-center text-center text-gray-400 gap-2 py-12">
                 <span className="text-4xl">🎙️</span>
-                <h3 className="font-serif font-bold text-lg text-gray-700">Gemini In-Person Meeting Note Taker</h3>
+                <h3 className="font-serif font-bold text-lg text-gray-700">Gemini Meeting Note Taker</h3>
                 <p className="text-xs max-w-md text-gray-500">
-                  Record an in-person meeting or upload a voice memo. Gemini will summarize the discussion, extract editable action items ready to push onto your Tasky board, and keep the raw transcript neatly tucked away in its own tab.
+                  Record an in-person meeting, capture a Google Meet tab, or upload a voice memo. Gemini will summarize the discussion, extract editable action items ready to push onto your Tasky board, and keep the speaker-separated transcript tucked away in its own tab.
                 </p>
               </div>
             ) : (
@@ -908,21 +1038,24 @@ export default function ToolsHub({
                     </div>
                   </div>
                 ) : (
-                  /* RAW TRANSCRIPT TAB */
+                  /* CLEAN SPEAKER-SEPARATED RAW TRANSCRIPT TAB */
                   <div className="flex flex-col gap-3 flex-1 overflow-hidden">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <input
                         type="text"
                         value={transcriptSearch}
                         onChange={(e) => setTranscriptSearch(e.target.value)}
-                        placeholder="🔍 Filter transcript lines..."
+                        placeholder="🔍 Filter transcript by speaker or keyword..."
                         className="flex-1 min-w-[200px] p-2 text-xs border border-gray-300 rounded bg-gray-50 focus:bg-white focus:outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => {
-                          navigator.clipboard.writeText(selectedMeeting.transcript || '');
-                          alert('Raw transcript copied to clipboard.');
+                          const formattedCopy = parsedTranscriptTurns
+                            .map(t => (t.speaker ? `${t.speaker}: ${t.text}` : t.text))
+                            .join('\n\n');
+                          navigator.clipboard.writeText(formattedCopy);
+                          alert('Formatted transcript copied to clipboard.');
                         }}
                         className="text-xs font-bold bg-gray-100 hover:bg-gray-200 text-gray-800 border border-gray-300 px-3 py-2 rounded transition shrink-0"
                       >
@@ -930,18 +1063,28 @@ export default function ToolsHub({
                       </button>
                     </div>
 
-                    <div className="flex-1 bg-gray-50 border border-gray-200 rounded-lg p-4 overflow-y-auto max-h-[460px] text-xs text-gray-700 leading-relaxed whitespace-pre-wrap font-mono">
-                      {(() => {
-                        const raw = selectedMeeting.transcript || 'No transcript available.';
-                        if (!transcriptSearch.trim()) return raw;
-                        const q = transcriptSearch.toLowerCase();
-                        const filteredLines = raw
-                          .split('\n')
-                          .filter(line => line.toLowerCase().includes(q));
-                        return filteredLines.length > 0
-                          ? filteredLines.join('\n')
-                          : `No lines matching "${transcriptSearch}".`;
-                      })()}
+                    <div className="flex-1 bg-gray-50 border border-gray-200 rounded-lg p-4 overflow-y-auto max-h-[460px] flex flex-col gap-3">
+                      {filteredTranscriptTurns.length === 0 ? (
+                        <p className="text-xs text-gray-400 italic text-center py-6">
+                          {transcriptSearch.trim()
+                            ? `No dialogue matching "${transcriptSearch}".`
+                            : 'No transcript available.'}
+                        </p>
+                      ) : (
+                        filteredTranscriptTurns.map((turn, idx) => (
+                          <div
+                            key={idx}
+                            className="bg-white p-3 rounded-lg border border-gray-200/80 shadow-2xs text-xs leading-relaxed"
+                          >
+                            {turn.speaker && (
+                              <span className="inline-block font-bold text-[11px] uppercase tracking-wider text-[#5B7049] mb-1">
+                                {turn.speaker}
+                              </span>
+                            )}
+                            <p className="text-gray-800 whitespace-pre-wrap">{turn.text}</p>
+                          </div>
+                        ))
+                      )}
                     </div>
                   </div>
                 )}
@@ -951,7 +1094,7 @@ export default function ToolsHub({
         </div>
       )}
 
-{/* TOOL 2: RECEIPT-TO-SLACK SCANNER */}
+      {/* TOOL 2: RECEIPT-TO-SLACK SCANNER */}
       {activeTool === 'receipt-scanner' && canUseReceiptScanner && (
         <ReceiptScannerTool
           userRole={userRole}
@@ -960,7 +1103,6 @@ export default function ToolsHub({
           companiesData={companiesData}
         />
       )}
-
     </div>
   );
 }
