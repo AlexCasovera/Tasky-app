@@ -13,11 +13,11 @@ export default function SlackReportsSection({
   formatDateKey,
   currentDate
 }) {
-  const [dispatchEnabled, setDispatchEnabled] = useState(loggedInUserObj?.dispatch_enabled || false);
+  const [dispatchEnabled, setDispatchEnabled] = useState(Boolean(loggedInUserObj?.dispatch_enabled));
   const [selectedDispatchMember, setSelectedDispatchMember] = useState(() => {
     return loggedInUserObj?.dispatch_target_name || loggedInUserObj?.name || (teamMembers[0]?.name || '');
   });
-  const [onlyHighPriority, setOnlyHighPriority] = useState(loggedInUserObj?.dispatch_priority_only || false);
+  const [onlyHighPriority, setOnlyHighPriority] = useState(Boolean(loggedInUserObj?.dispatch_priority_only));
   const [isSendingTest, setIsSendingTest] = useState(false);
   const [dispatchStatusMessage, setDispatchStatusMessage] = useState('');
   const [isSavingSlackId, setIsSavingSlackId] = useState(false);
@@ -31,6 +31,49 @@ export default function SlackReportsSection({
   const [eodStatusMessage, setEodStatusMessage] = useState('');
 
   const activeTargetObj = teamMembers.find(m => m.name === selectedDispatchMember) || targetMemberObj || teamMembers[0];
+
+  // Hydrate saved Slack Morning Dispatch preferences from Supabase when Settings opens
+  useEffect(() => {
+    if (!loggedInUserObj?.id) return;
+
+    let isMounted = true;
+    const loadDispatchPreferences = async () => {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('dispatch_enabled, dispatch_target_name, dispatch_priority_only, slack_user_id')
+        .eq('id', loggedInUserObj.id)
+        .single();
+
+      if (!isMounted || error || !data) return;
+
+      setDispatchEnabled(Boolean(data.dispatch_enabled));
+      if (data.dispatch_target_name) {
+        setSelectedDispatchMember(data.dispatch_target_name);
+      } else if (loggedInUserObj.name) {
+        setSelectedDispatchMember(loggedInUserObj.name);
+      }
+      setOnlyHighPriority(Boolean(data.dispatch_priority_only));
+
+      setTeamMembers(prev =>
+        prev.map(m =>
+          m.id === loggedInUserObj.id
+            ? {
+                ...m,
+                dispatch_enabled: Boolean(data.dispatch_enabled),
+                dispatch_target_name: data.dispatch_target_name || m.name,
+                dispatch_priority_only: Boolean(data.dispatch_priority_only),
+                slackUserId: data.slack_user_id || m.slackUserId || ''
+              }
+            : m
+        )
+      );
+    };
+
+    loadDispatchPreferences();
+    return () => {
+      isMounted = false;
+    };
+  }, [loggedInUserObj?.id]);
 
   useEffect(() => {
     if (userRole !== 'admin') return;

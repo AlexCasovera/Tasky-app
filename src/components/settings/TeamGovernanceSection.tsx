@@ -2,6 +2,7 @@
 // @ts-nocheck
 import { useState } from 'react';
 import { supabase } from '../../supabaseClient';
+import { API_BASE_URL } from '../../utils';
 
 export default function TeamGovernanceSection({
   teamMembers,
@@ -26,6 +27,9 @@ export default function TeamGovernanceSection({
   setMemberColor,
   handleDeleteMember
 }) {
+  const [originalMemberName, setOriginalMemberName] = useState('');
+  const [isSavingMember, setIsSavingMember] = useState(false);
+
   const [memberInventoryAccess, setMemberInventoryAccess] = useState(false);
   const [memberSupplyAccess, setMemberSupplyAccess] = useState(false);
   const [memberSupplyCompanies, setMemberSupplyCompanies] = useState([]);
@@ -35,17 +39,20 @@ export default function TeamGovernanceSection({
 
   const handleOpenEditMemberCustom = (member) => {
     handleOpenEditMember(member);
+    setOriginalMemberName(member.name || '');
+    setMemberPassword(''); // Keep blank unless admin enters a new password to reset
     setMemberInventoryAccess(Boolean(member.inventoryAccess));
     setMemberSupplyAccess(Boolean(member.supplySheetAccess));
     setMemberAllowInProgress(Boolean(member.allowInProgress || member.allow_in_progress));
     setMemberMeetingNotesAccess(Boolean(member.meetingNotesAccess || member.meeting_notes_access));
-    setMemberReceiptScannerAccess(Boolean(member.receiptScannerAccess || member.receipt_scanner_access));
+    setMemberReceiptScannerAccess(Boolean(member.receiptScannerAccess || member.receiptScannerAccess));
     const rawComps = member.supplySheetCompanies || [];
     setMemberSupplyCompanies(Array.isArray(rawComps) ? rawComps : JSON.parse(rawComps || '[]'));
   };
 
   const handleResetMemberCustom = () => {
     resetMemberForm();
+    setOriginalMemberName('');
     setMemberInventoryAccess(false);
     setMemberSupplyAccess(false);
     setMemberAllowInProgress(false);
@@ -63,58 +70,107 @@ export default function TeamGovernanceSection({
   };
 
   const handleSaveMemberWithPermissions = async () => {
-    if (!memberName.trim()) return alert('Please enter a name.');
+    if (!memberName.trim()) return alert('Please enter a full name.');
+    if (!memberEmail.trim()) return alert('Please enter an email address.');
 
-    const initials = memberName.split(' ').map(n => n[0]).join('').toUpperCase().slice(0, 2);
-
-    const payload = {
-      name: memberName,
-      initials,
-      role: memberRole,
-      color: memberColor,
-      slack_user_id: memberSlackId.trim() || null,
-      inventory_access: memberInventoryAccess,
-      supply_sheet_access: memberSupplyAccess,
-      supply_sheet_companies: memberSupplyCompanies,
-      allow_in_progress: memberAllowInProgress,
-      meeting_notes_access: memberMeetingNotesAccess,
-      receipt_scanner_access: memberReceiptScannerAccess
-    };
-
-    if (editingMemberId) {
-      const { error } = await supabase.from('profiles').update(payload).eq('id', editingMemberId);
-      if (error) return alert(`Error updating team member: ${error.message}`);
-    } else {
-      if (!memberEmail.trim()) return alert('Please enter an email address.');
-      const newId = crypto.randomUUID();
-      const { error } = await supabase.from('profiles').insert({
-        id: newId,
-        email: memberEmail,
-        ...payload
-      });
-      if (error) return alert(`Error creating team member: ${error.message}`);
+    if (!editingMemberId && !memberPassword.trim()) {
+      return alert('Please enter a starting password (at least 6 characters) for the new employee.');
+    }
+    if (memberPassword.trim() && memberPassword.trim().length < 6) {
+      return alert('Password must be at least 6 characters.');
     }
 
-    const { data: updatedProfiles } = await supabase.from('profiles').select('*');
-    if (updatedProfiles) {
-      setTeamMembers(updatedProfiles.map(p => ({
-        id: p.id,
-        name: p.name || p.email.split('@')[0],
-        initials: p.initials || p.email.substring(0, 2).toUpperCase(),
-        email: p.email,
-        role: p.role || 'employee',
-        color: p.color || '#2A9D8F',
-        slackUserId: p.slack_user_id || '',
-        inventoryAccess: Boolean(p.inventory_access),
-        supplySheetAccess: Boolean(p.supply_sheet_access),
-        supplySheetCompanies: p.supply_sheet_companies || [],
-        allowInProgress: Boolean(p.allow_in_progress),
-        meetingNotesAccess: Boolean(p.meeting_notes_access),
-        receiptScannerAccess: Boolean(p.receipt_scanner_access)
-      })));
-    }
+    setIsSavingMember(true);
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const accessToken = session?.access_token;
+      if (!accessToken) {
+        return alert('Your admin session expired. Please refresh the page and log in again.');
+      }
 
-    handleResetMemberCustom();
+      const payload = {
+        action: editingMemberId ? 'update' : 'create',
+        userId: editingMemberId || undefined,
+        oldName: originalMemberName,
+        name: memberName.trim(),
+        email: memberEmail.trim().toLowerCase(),
+        password: memberPassword.trim(),
+        slackUserId: memberSlackId.trim(),
+        role: memberRole,
+        color: memberColor,
+        allowInProgress: memberAllowInProgress,
+        meetingNotesAccess: memberMeetingNotesAccess,
+        receiptScannerAccess: memberReceiptScannerAccess,
+        inventoryAccess: memberInventoryAccess,
+        supplySheetAccess: memberSupplyAccess,
+        supplySheetCompanies: memberSupplyCompanies
+      };
+
+      let response;
+      try {
+        response = await fetch(`${API_BASE_URL}/api/manage-user`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`
+          },
+          body: JSON.stringify(payload)
+        });
+        if (response.status === 404) throw new Error('Primary endpoint 404');
+      } catch {
+        response = await fetch('/api/manage-user', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`
+          },
+          body: JSON.stringify(payload)
+        });
+      }
+
+      const rawText = await response.text();
+      let data;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(`Server returned HTTP ${response.status}`);
+      }
+
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to save user account.');
+      }
+
+      const { data: updatedProfiles } = await supabase.from('profiles').select('*');
+      if (updatedProfiles) {
+        setTeamMembers(updatedProfiles.map(p => ({
+          id: p.id,
+          name: p.name || p.email.split('@')[0],
+          initials: p.initials || p.email.substring(0, 2).toUpperCase(),
+          email: p.email,
+          role: p.role || 'employee',
+          color: p.color || '#2A9D8F',
+          slackUserId: p.slack_user_id || '',
+          inventoryAccess: Boolean(p.inventory_access),
+          supplySheetAccess: Boolean(p.supply_sheet_access),
+          supplySheetCompanies: p.supply_sheet_companies || [],
+          allowInProgress: Boolean(p.allow_in_progress),
+          meetingNotesAccess: Boolean(p.meeting_notes_access),
+          receiptScannerAccess: Boolean(p.receipt_scanner_access)
+        })));
+      }
+
+      alert(
+        editingMemberId
+          ? `✓ Updated profile${memberPassword.trim() ? ' & reset password' : ''} for ${memberName.trim()}!`
+          : `✓ Created login account for ${memberName.trim()}! They can sign in immediately.`
+      );
+
+      handleResetMemberCustom();
+    } catch (err) {
+      alert(`Account Error: ${err.message}`);
+    } finally {
+      setIsSavingMember(false);
+    }
   };
 
   return (
@@ -124,6 +180,7 @@ export default function TeamGovernanceSection({
         <div className="flex justify-between items-center mb-2">
           <h4 className="font-bold text-xs uppercase tracking-wider text-gray-500">Active Team Members</h4>
           <button
+            type="button"
             onClick={handleResetMemberCustom}
             className="text-xs font-bold bg-[#A9B1A6] text-white px-2 py-0.5 rounded hover:bg-gray-600 transition"
           >
@@ -176,6 +233,7 @@ export default function TeamGovernanceSection({
                 </div>
               </div>
               <button
+                type="button"
                 onClick={() => handleOpenEditMemberCustom(member)}
                 className="text-xs font-bold text-blue-700 hover:underline shrink-0"
               >
@@ -189,7 +247,7 @@ export default function TeamGovernanceSection({
       {/* EDIT/CREATE PROFILE FORM */}
       <div className="bg-white p-4 rounded-lg border border-gray-200 flex flex-col gap-3">
         <h4 className="font-bold text-xs uppercase tracking-wider text-gray-700 border-b pb-1">
-          {editingMemberId ? 'Edit Team Member Profile' : 'Create New Team Member'}
+          {editingMemberId ? 'Edit Team Member Profile & Credentials' : 'Create New Team Member'}
         </h4>
 
         <div>
@@ -215,13 +273,15 @@ export default function TeamGovernanceSection({
         </div>
 
         <div>
-          <label className="block text-xs font-bold text-gray-700 mb-1">Password</label>
+          <label className="block text-xs font-bold text-gray-700 mb-1">
+            {editingMemberId ? 'Reset Password (Optional)' : 'Password *'}
+          </label>
           <div className="relative flex items-center">
             <input
               type={showPassword ? 'text' : 'password'}
               value={memberPassword}
               onChange={(e) => setMemberPassword(e.target.value)}
-              placeholder="••••••••"
+              placeholder={editingMemberId ? 'Leave blank to keep current password' : 'Minimum 6 characters'}
               className="w-full p-2 text-xs border border-gray-300 rounded focus:outline-none pr-12"
             />
             <button
@@ -358,24 +418,36 @@ export default function TeamGovernanceSection({
         <div className="flex justify-between items-center pt-2 mt-1 border-t border-gray-200">
           {editingMemberId && (
             <button
+              type="button"
+              disabled={isSavingMember}
               onClick={() => handleDeleteMember(editingMemberId, memberName)}
-              className="text-xs text-red-600 font-bold hover:underline"
+              className="text-xs text-red-600 font-bold hover:underline disabled:opacity-50"
             >
               Delete Profile
             </button>
           )}
           <div className="flex gap-2 ml-auto">
             <button
+              type="button"
+              disabled={isSavingMember}
               onClick={handleResetMemberCustom}
-              className="px-3 py-1.5 rounded text-xs font-bold text-gray-500 hover:bg-gray-100"
+              className="px-3 py-1.5 rounded text-xs font-bold text-gray-500 hover:bg-gray-100 disabled:opacity-50"
             >
               Cancel
             </button>
             <button
+              type="button"
+              disabled={isSavingMember}
               onClick={handleSaveMemberWithPermissions}
-              className="bg-[#333333] text-white px-4 py-1.5 rounded text-xs font-bold hover:bg-black transition"
+              className="bg-[#333333] text-white px-4 py-1.5 rounded text-xs font-bold hover:bg-black transition disabled:opacity-50"
             >
-              {editingMemberId ? 'Update Profile' : 'Add Member'}
+              {isSavingMember
+                ? editingMemberId
+                  ? 'Updating...'
+                  : 'Creating...'
+                : editingMemberId
+                ? 'Update Profile'
+                : 'Add Member'}
             </button>
           </div>
         </div>
