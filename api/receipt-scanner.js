@@ -3,19 +3,67 @@ import { createClient } from '@supabase/supabase-js';
 
 export const maxDuration = 60;
 
+const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+
+async function getConfiguredModels(supabase) {
+  if (!supabase) return DEFAULT_MODELS;
+  try {
+    const { data } = await supabase
+      .from('app_config')
+      .select('value')
+      .eq('key', 'gemini_models')
+      .single();
+
+    if (data?.value) {
+      const parsed = data.value
+        .split(',')
+        .map(m => m.trim())
+        .filter(Boolean);
+      if (parsed.length > 0) return parsed;
+    }
+  } catch {
+    // Fall back to defaults
+  }
+  return DEFAULT_MODELS;
+}
+
+async function discoverFlashModels(apiKey) {
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
+    if (!res.ok) return [];
+    const json = await res.json();
+    return (json.models || [])
+      .filter(
+        m =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent') &&
+          m.name?.includes('flash') &&
+          !m.name.includes('embedding') &&
+          !m.name.includes('tts')
+      )
+      .map(m => m.name.replace(/^models\//, ''))
+      .slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
 async function sendFailsafeAlert(supabase, uploadedBy, company, errorReason, slackToken) {
   if (!uploadedBy) return;
 
   const alertText = `⚠️ Receipt Upload Failed (${company}): ${errorReason}. Please re-post manually or retry in Tasky Tools.`;
 
   if (supabase) {
-    await supabase.from('notifications').insert({
-      text: alertText,
-      type: 'deadline',
-      target_type: 'userName',
-      target_value: uploadedBy,
-      read: false
-    }).catch(() => {});
+    await supabase
+      .from('notifications')
+      .insert({
+        text: alertText,
+        type: 'deadline',
+        target_type: 'userName',
+        target_value: uploadedBy,
+        read: false
+      })
+      .catch(() => {});
 
     if (slackToken) {
       const { data: profile } = await supabase
@@ -50,7 +98,8 @@ export default async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  const geminiKey = process.env.GEMINI_API_KEY;
+  // Try Free Tier key first across all models, then fall back to Paid Tier 1 key
+  const apiKeys = [process.env.GEMINI_FREE_API_KEY, process.env.GEMINI_API_KEY].filter(Boolean);
   const slackToken = process.env.SLACK_BOT_TOKEN;
   const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
   const supabaseKey =
@@ -88,7 +137,9 @@ export default async function handler(req, res) {
 
     // 2. Run Gemini OCR only if Total or Store wasn't manually provided
     if (!finalTotal || !finalVendor) {
-      if (!geminiKey) throw new Error('GEMINI_API_KEY is not configured on the server.');
+      if (apiKeys.length === 0) {
+        throw new Error('GEMINI_FREE_API_KEY or GEMINI_API_KEY is not configured on the server.');
+      }
 
       const requestBody = {
         contents: [
@@ -125,30 +176,60 @@ export default async function handler(req, res) {
         }
       };
 
-      // Use fastest Flash models first for low latency
-      const models = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+      const configuredModels = await getConfiguredModels(supabase);
       let geminiData = null;
       let lastErr = '';
+      let sawNotFound = false;
 
-      for (const model of models) {
-        try {
-          const apiRes = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(requestBody)
+      for (const currentKey of apiKeys) {
+        for (const model of configuredModels) {
+          try {
+            const apiRes = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(requestBody)
+              }
+            );
+            const json = await apiRes.json();
+            if (apiRes.ok) {
+              geminiData = json;
+              break;
             }
-          );
-          const json = await apiRes.json();
-          if (apiRes.ok) {
-            geminiData = json;
-            break;
+            if (apiRes.status === 404) sawNotFound = true;
+            lastErr = json.error?.message || `Gemini ${model} error (${apiRes.status})`;
+          } catch (e) {
+            lastErr = e.message;
           }
-          lastErr = json.error?.message || `Gemini ${model} error (${apiRes.status})`;
-        } catch (e) {
-          lastErr = e.message;
         }
+
+        // Self-healing fallback: if configured models were retired (404), auto-discover active Flash models
+        if (!geminiData && sawNotFound) {
+          const discovered = await discoverFlashModels(currentKey);
+          for (const model of discovered) {
+            if (configuredModels.includes(model)) continue;
+            try {
+              const apiRes = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(requestBody)
+                }
+              );
+              const json = await apiRes.json();
+              if (apiRes.ok) {
+                geminiData = json;
+                break;
+              }
+            } catch {
+              // continue
+            }
+          }
+        }
+
+        if (geminiData) break;
       }
 
       if (!geminiData) {

@@ -1,6 +1,51 @@
 // api/ai-qc-check.js
 import { createClient } from '@supabase/supabase-js';
 
+const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+
+async function getConfiguredModels(supabase) {
+  if (!supabase) return DEFAULT_MODELS;
+  try {
+    const { data } = await supabase
+      .from('app_config')
+      .select('value')
+      .eq('key', 'gemini_models')
+      .single();
+
+    if (data?.value) {
+      const parsed = data.value
+        .split(',')
+        .map(m => m.trim())
+        .filter(Boolean);
+      if (parsed.length > 0) return parsed;
+    }
+  } catch {
+    // Fall back to defaults
+  }
+  return DEFAULT_MODELS;
+}
+
+async function discoverFlashModels(apiKey) {
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
+    if (!res.ok) return [];
+    const json = await res.json();
+    return (json.models || [])
+      .filter(
+        m =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent') &&
+          m.name?.includes('flash') &&
+          !m.name.includes('embedding') &&
+          !m.name.includes('tts')
+      )
+      .map(m => m.name.replace(/^models\//, ''))
+      .slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
 async function urlToInlineData(imageUrl) {
   const imgRes = await fetch(imageUrl);
   if (!imgRes.ok) {
@@ -79,9 +124,9 @@ export default async function handler(req, res) {
       return res.status(200).json({ success: true, passed: true, feedback: 'No active AI QC rules found.' });
     }
 
-    const geminiKey = process.env.GEMINI_API_KEY;
-    if (!geminiKey) {
-      return res.status(500).json({ error: 'GEMINI_API_KEY is not set in Vercel environment variables.' });
+    const apiKeys = [process.env.GEMINI_FREE_API_KEY, process.env.GEMINI_API_KEY].filter(Boolean);
+    if (apiKeys.length === 0) {
+      return res.status(500).json({ error: 'GEMINI_FREE_API_KEY or GEMINI_API_KEY is not set in Vercel environment variables.' });
     }
 
     const rulesPrompt = activeRules
@@ -138,37 +183,73 @@ UNIVERSAL INSPECTION PROTOCOL:
       }
     };
 
-    const models = ['gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+    const configuredModels = await getConfiguredModels(supabase);
     let geminiData = null;
     let lastErrorMsg = '';
     let lastStatus = 500;
+    let sawNotFound = false;
 
-    for (const model of models) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 12000);
+    for (const currentKey of apiKeys) {
+      for (const model of configuredModels) {
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 12000);
 
-        const apiRes = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${geminiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody),
-            signal: controller.signal
+          const apiRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(requestBody),
+              signal: controller.signal
+            }
+          );
+          clearTimeout(timeoutId);
+
+          const json = await apiRes.json();
+          if (apiRes.ok) {
+            geminiData = json;
+            break;
           }
-        );
-        clearTimeout(timeoutId);
-
-        const json = await apiRes.json();
-        if (apiRes.ok) {
-          geminiData = json;
-          break;
+          lastStatus = apiRes.status;
+          if (apiRes.status === 404) sawNotFound = true;
+          lastErrorMsg = json.error?.message || `Gemini ${model} failed (${apiRes.status})`;
+        } catch (err) {
+          lastErrorMsg = err.name === 'AbortError' ? `Gemini ${model} timed out.` : err.message;
         }
-        lastStatus = apiRes.status;
-        lastErrorMsg = json.error?.message || `Gemini ${model} failed (${apiRes.status})`;
-      } catch (err) {
-        lastErrorMsg = err.name === 'AbortError' ? `Gemini ${model} timed out.` : err.message;
       }
+
+      if (!geminiData && sawNotFound) {
+        const discovered = await discoverFlashModels(currentKey);
+        for (const model of discovered) {
+          if (configuredModels.includes(model)) continue;
+          try {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+            const apiRes = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(requestBody),
+                signal: controller.signal
+              }
+            );
+            clearTimeout(timeoutId);
+
+            const json = await apiRes.json();
+            if (apiRes.ok) {
+              geminiData = json;
+              break;
+            }
+          } catch {
+            // continue
+          }
+        }
+      }
+
+      if (geminiData) break;
     }
 
     if (!geminiData) {
