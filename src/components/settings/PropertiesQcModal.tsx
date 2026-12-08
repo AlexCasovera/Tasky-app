@@ -1,7 +1,7 @@
 // src/components/settings/PropertiesQcModal.tsx
 // @ts-nocheck
 import { useState, useEffect, useRef } from 'react';
-import { compressImage, deleteStorageUrls, API_BASE_URL } from '../../utils';
+import { compressImage, deleteStorageUrls, API_BASE_URL, formatDateKey } from '../../utils';
 import { supabase } from '../../supabaseClient';
 
 const CHECKIN_LEAD_TIME_OPTIONS = [
@@ -246,13 +246,16 @@ export default function PropertiesQcModal({
     await saveUnitStages(unit.id, stages);
   };
 
-  const handleTriggerIcalSync = async (specificUnitId = null) => {
+  const handleTriggerIcalSync = async (specificUnitId = null, silent = false) => {
     const missingMgrProps = properties.filter(p => !(p.turnover_manager || '').trim());
     if (missingMgrProps.length > 0) {
-      return alert(
-        `⚠️ Please assign a Turnover Clean Manager to every property first:\n\n` +
-        missingMgrProps.map(p => `• ${p.name}`).join('\n')
-      );
+      if (!silent) {
+        alert(
+          `⚠️ Please assign a Turnover Clean Manager to every property first:\n\n` +
+          missingMgrProps.map(p => `• ${p.name}`).join('\n')
+        );
+      }
+      return;
     }
 
     setIsSyncingIcal(true);
@@ -275,26 +278,28 @@ export default function PropertiesQcModal({
 
       if (!res.ok) throw new Error(data.error || 'Sync failed');
 
-      const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
-        ? `\n\n📋 Feed Breakdown:\n${data.units
-            .map(u => `• ${u.unit}: ${u.reservationsFound} guest stay(s), ${u.blockedIgnored} blocked ignored`)
-            .join('\n')}`
-        : '';
+      if (!silent) {
+        const unitBreakdown = Array.isArray(data.units) && data.units.length > 0
+          ? `\n\n📋 Feed Breakdown:\n${data.units
+              .map(u => `• ${u.unit}: ${u.reservationsFound} guest stay(s), ${u.blockedIgnored} blocked ignored`)
+              .join('\n')}`
+          : '';
 
-      const warningLines = Array.isArray(data.warnings) && data.warnings.length > 0
-        ? `\n\n⚠️ Notices:\n${data.warnings.map(w => `• ${w}`).join('\n')}`
-        : '';
+        const warningLines = Array.isArray(data.warnings) && data.warnings.length > 0
+          ? `\n\n⚠️ Notices:\n${data.warnings.map(w => `• ${w}`).join('\n')}`
+          : '';
 
-      alert(
-        `✅ iCal Sync Complete!\n\n` +
-        `• New Tasks Created: ${data.created}\n` +
-        `• Existing Tasks Updated: ${data.updated}\n` +
-        `• Cancelled Stays Removed: ${data.cancelled}` +
-        unitBreakdown +
-        warningLines
-      );
+        alert(
+          `✅ iCal Sync Complete!\n\n` +
+          `• New Tasks Created: ${data.created}\n` +
+          `• Existing Tasks Updated: ${data.updated}\n` +
+          `• Cancelled Stays Removed: ${data.cancelled}` +
+          unitBreakdown +
+          warningLines
+        );
+      }
     } catch (err) {
-      alert(`iCal Sync Error: ${err.message}`);
+      if (!silent) alert(`iCal Sync Error: ${err.message}`);
     } finally {
       setIsSyncingIcal(false);
     }
@@ -402,6 +407,7 @@ export default function PropertiesQcModal({
 
     const matchedTpl = findTemplateByLabel(newUnitTemplateTitle);
     const matchedCheckinTpl = findTemplateByLabel(newUnitCheckinTemplateTitle);
+    const todayStr = formatDateKey(new Date());
 
     const { error } = await supabase.from('property_units').insert({
       property_id: parentProp.id,
@@ -410,6 +416,7 @@ export default function PropertiesQcModal({
       blueprint: finalTags[0],
       blueprints: finalTags,
       ical_url: newUnitIcal.trim(),
+      sync_start_date: todayStr,
       default_template_id: matchedTpl ? String(matchedTpl.id) : null,
       default_template_title: (matchedTpl?.name || matchedTpl?.title || newUnitTemplateTitle || 'Clean QC').trim(),
       default_company: matchedTpl?.company || 'Casovera',
@@ -453,6 +460,38 @@ export default function PropertiesQcModal({
       return alert('Unit name and at least one Blueprint tag are required.');
     }
 
+    const todayStr = formatDateKey(new Date());
+    const oldUrl = (unit.ical_url || '').trim();
+    const newUrl = (editUnitIcal || '').trim();
+    const urlChanged = oldUrl !== newUrl;
+    const isReplacingLiveLink = Boolean(oldUrl && urlChanged);
+
+    if (isReplacingLiveLink) {
+      const confirmed = window.confirm(
+        newUrl
+          ? `You are replacing the iCal link for "${trimmedUnit}".\n\n` +
+            `• All past and completed cleans before ${todayStr} will be KEPT.\n` +
+            `• Uncompleted future cleans from ${todayStr} onward from the old link will be REPLACED by the new calendar.\n\n` +
+            `Continue?`
+          : `You are removing the iCal link for "${trimmedUnit}".\n\n` +
+            `• All past and completed cleans before ${todayStr} will be KEPT.\n` +
+            `• Uncompleted future cleans from ${todayStr} onward from the old link will be REMOVED.\n\n` +
+            `Continue?`
+      );
+      if (!confirmed) return;
+
+      const { error: purgeErr } = await supabase
+        .from('tasks')
+        .delete()
+        .eq('ical_unit_id', unit.id)
+        .gte('date', todayStr)
+        .neq('status', 'completed');
+
+      if (purgeErr) {
+        return alert(`Could not clear future tasks from old calendar: ${purgeErr.message}`);
+      }
+    }
+
     const matchedTpl = findTemplateByLabel(editUnitTemplateTitle);
     const matchedCheckinTpl = findTemplateByLabel(editUnitCheckinTemplateTitle);
 
@@ -462,7 +501,8 @@ export default function PropertiesQcModal({
         unit_name: trimmedUnit,
         blueprint: finalTags[0],
         blueprints: finalTags,
-        ical_url: editUnitIcal.trim(),
+        ical_url: newUrl,
+        ...(urlChanged ? { sync_start_date: todayStr } : {}),
         default_template_id: matchedTpl ? String(matchedTpl.id) : null,
         default_template_title: (matchedTpl?.name || matchedTpl?.title || editUnitTemplateTitle || 'Clean QC').trim(),
         default_company: matchedTpl?.company || unit.default_company || 'Casovera',
@@ -483,7 +523,11 @@ export default function PropertiesQcModal({
     }
 
     setEditingUnitId(null);
-    fetchPropertiesAndQc();
+    await fetchPropertiesAndQc();
+
+    if (newUrl && urlChanged) {
+      await handleTriggerIcalSync(unit.id, false);
+    }
   };
 
   const handleDeleteUnit = async (unit) => {
@@ -812,7 +856,7 @@ export default function PropertiesQcModal({
               <div>
                 <span className="font-bold text-purple-950 block">📅 Automated iCal Sync (Check-Outs & Check-Ins)</span>
                 <span className="text-[11px] text-purple-800">
-                  Syncs checkout turnovers and optional pre-arrival check-in prep tasks within 60 days.
+                  Syncs checkout turnovers and optional pre-arrival check-in prep tasks from each unit's cutover date forward.
                 </span>
               </div>
               <button
@@ -1394,6 +1438,11 @@ export default function PropertiesQcModal({
                                   {u.ical_url && (
                                     <span className="bg-purple-100 text-purple-900 px-1.5 py-0.5 rounded text-[10px] font-bold">
                                       📅 Out: {activeOutLabel}
+                                    </span>
+                                  )}
+                                  {u.ical_url && u.sync_start_date && (
+                                    <span className="bg-gray-200 text-gray-700 px-1.5 py-0.5 rounded text-[10px] font-semibold">
+                                      From {u.sync_start_date}
                                     </span>
                                   )}
                                   {u.ical_url && u.checkin_template_title && (

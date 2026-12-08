@@ -256,6 +256,10 @@ export default async function handler(req, res) {
         continue;
       }
 
+      // Enforce link cutover date: never import or overwrite anything prior to today or sync_start_date
+      const unitSyncStart = unit.sync_start_date ? String(unit.sync_start_date).slice(0, 10) : '';
+      const cutoverDate = unitSyncStart && unitSyncStart > todayStr ? unitSyncStart : todayStr;
+
       const defaultCheckinTime = (parentProp?.default_checkin_time || '15:00').trim();
 
       // Use this unit's Individual Room Timeline if enabled; otherwise use the Property Master Timeline
@@ -330,14 +334,15 @@ export default async function handler(req, res) {
       const { data: existingTasks } = await supabase
         .from('tasks')
         .select('*')
-        .eq('ical_unit_id', unit.id);
+        .eq('ical_unit_id', unit.id)
+        .is('deleted_at', null);
 
       const existingByUid = new Map((existingTasks || []).map(t => [t.ical_uid, t]));
       const activeFeedUids = new Set();
 
       for (const resv of guestReservations) {
-        // 1. CHECK-OUT / TURNOVER TASK (DTEND)
-        if (resv.checkOutDate >= todayStr && resv.checkOutDate <= maxDateStr) {
+        // 1. CHECK-OUT / TURNOVER TASK (DTEND) — strictly on or after cutoverDate
+        if (resv.checkOutDate >= cutoverDate && resv.checkOutDate <= maxDateStr) {
           const legacyUid = `${unit.id}::${resv.uid}`;
           const checkoutUid = `${unit.id}::${resv.uid}::checkout`;
           const existing = existingByUid.get(checkoutUid) || existingByUid.get(legacyUid);
@@ -421,7 +426,7 @@ export default async function handler(req, res) {
               list.push(`${unit.unit_name} — ${resv.summary} (${resv.checkOutDate}${isSameDayTurn ? ' 🔥' : ''})`);
               managerNewBookings.set(turnoverManager, list);
             }
-          } else if (existing.status !== 'completed') {
+          } else if (existing.status !== 'completed' && existing.date >= cutoverDate) {
             const needsAssigneeBackfill = !Array.isArray(existing.assignees) || existing.assignees.length === 0;
             const dateOrPriorityChanged = existing.date !== resv.checkOutDate || existing.priority !== priority;
             const titleOrTagChanged =
@@ -475,8 +480,8 @@ export default async function handler(req, res) {
           }
         }
 
-        // 2. PRE-ARRIVAL CHECK-IN TASK (DTSTART)
-        if (checkinTpl && resv.checkInDate >= todayStr && resv.checkInDate <= maxDateStr) {
+        // 2. PRE-ARRIVAL CHECK-IN TASK (DTSTART) — strictly on or after cutoverDate
+        if (checkinTpl && resv.checkInDate >= cutoverDate && resv.checkInDate <= maxDateStr) {
           const checkinUid = `${unit.id}::${resv.uid}::checkin`;
           activeFeedUids.add(checkinUid);
 
@@ -495,7 +500,6 @@ export default async function handler(req, res) {
               ? checkinTpl.assignees
               : [turnoverManager];
 
-          // Calculate start/end window from Property Check-In Time minus unit's Check-In Lead-Time dropdown
           const offsetMins = Number(unit.checkin_offset_minutes ?? 60);
           const ciEndMins = hhmmToMinutes(defaultCheckinTime, 15 * 60);
           let ciStart;
@@ -585,6 +589,7 @@ export default async function handler(req, res) {
             if (!ciErr) createdCount++;
           } else if (
             existingCi.status !== 'completed' &&
+            existingCi.date >= cutoverDate &&
             (existingCi.date !== resv.checkInDate ||
               existingCi.start_time !== ciStart ||
               existingCi.end_time !== ciEnd ||
@@ -609,11 +614,11 @@ export default async function handler(req, res) {
         }
       }
 
-      // Auto-cancel uncompleted future tasks whose reservation disappeared or was blocked
+      // Auto-cancel uncompleted tasks strictly on or after cutoverDate whose reservation disappeared or was blocked
       for (const existing of existingTasks || []) {
         if (
           existing.status !== 'completed' &&
-          existing.date >= todayStr &&
+          existing.date >= cutoverDate &&
           existing.date <= maxDateStr &&
           !activeFeedUids.has(existing.ical_uid)
         ) {
@@ -635,6 +640,7 @@ export default async function handler(req, res) {
 
       unitSummaries.push({
         unit: unit.unit_name,
+        cutoverDate,
         reservationsFound: guestReservations.length,
         blockedIgnored: allEvents.length - guestReservations.length
       });
