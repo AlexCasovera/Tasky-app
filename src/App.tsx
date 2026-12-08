@@ -538,8 +538,24 @@ useEffect(() => {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'tasks' },
-        () => {
-          fetchCloudData();
+        (payload) => {
+          if (payload.eventType === 'INSERT' && payload.new) {
+            const mappedNew = mapRawTask(payload.new);
+            setTasks(prev =>
+              prev.some(t => String(t.id) === String(mappedNew.id))
+                ? prev.map(t => (String(t.id) === String(mappedNew.id) ? mappedNew : t))
+                : [mappedNew, ...prev]
+            );
+          } else if (payload.eventType === 'UPDATE' && payload.new) {
+            const mappedUpdated = mapRawTask(payload.new);
+            setTasks(prev =>
+              prev.map(t => (String(t.id) === String(mappedUpdated.id) ? mappedUpdated : t))
+            );
+          } else if (payload.eventType === 'DELETE' && payload.old) {
+            setTasks(prev =>
+              prev.filter(t => String(t.id) !== String(payload.old.id))
+            );
+          }
         }
       )
       .subscribe();
