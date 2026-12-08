@@ -455,6 +455,8 @@ export const mapToDb = (t) => {
     ai_qc_status: t.aiQcStatus || 'none',
     ai_qc_results: t.aiQcResults || {},
     task_type: t.taskType || 'general',
+    deleted_at: t.deletedAt || null,
+    deleted_by: t.deletedBy || null
   };
 };
 
@@ -525,6 +527,8 @@ export const mapFromDb = (r) => {
     requireAiQc: Boolean(r.require_ai_qc),
     aiQcStatus: r.ai_qc_status || 'none',
     taskType: r.task_type || 'general',
+    deletedAt: r.deleted_at || null,
+    deletedBy: r.deleted_by || null,
     aiQcResults: typeof r.ai_qc_results === 'string' ? JSON.parse(r.ai_qc_results) : (r.ai_qc_results || {})
   };
 };

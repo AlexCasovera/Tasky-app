@@ -1,6 +1,6 @@
 // src/App.tsx
 // @ts-nocheck
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { supabase } from './supabaseClient';
 import Auth from './Auth';
 import {
@@ -42,9 +42,13 @@ import ListAndCompletedViews from './components/ListAndCompletedViews';
 import InventoryDashboard from './components/InventoryDashboard';
 import SupplyRequestModal from './components/SupplyRequestModal';
 import ToolsHub from './components/ToolsHub';
+import TrashBinModal from './components/TrashBinModal';
+import MergeTasksModal from './components/MergeTasksModal';
 
 const generateTaskId = () =>
   `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 export default function App() {
   const [session, setSession] = useState<any>(null);
@@ -96,6 +100,8 @@ export default function App() {
   const [activeEmployeeFilters, setActiveEmployeeFilters] = useState([]);
   const [listScope, setListScope] = useState('day');
   const [isSupplyModalOpen, setIsSupplyModalOpen] = useState(false);
+  const [isTrashOpen, setIsTrashOpen] = useState(false);
+  const [isMergeOpen, setIsMergeOpen] = useState(false);
   const [allInventory, setAllInventory] = useState([]);
 
   useEffect(() => {
@@ -108,9 +114,9 @@ export default function App() {
   const [hideSupplyBtn, setHideSupplyBtn] = useState(() => JSON.parse(localStorage.getItem('hideSupplyBtn') || 'false'));
   const [hideToolsBtn, setHideToolsBtn] = useState(() => JSON.parse(localStorage.getItem('hideToolsBtn') || 'false'));
 
-useEffect(() => {
-  localStorage.setItem('hideToolsBtn', JSON.stringify(hideToolsBtn));
-}, [hideToolsBtn]);
+  useEffect(() => {
+    localStorage.setItem('hideToolsBtn', JSON.stringify(hideToolsBtn));
+  }, [hideToolsBtn]);
 
   useEffect(() => {
     localStorage.setItem('hiddenCompanies', JSON.stringify(hiddenCompanies));
@@ -439,6 +445,20 @@ useEffect(() => {
   const [hasLoadedFullHistory, setHasLoadedFullHistory] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
 
+  const activeTasks = useMemo(
+    () => tasks.filter(t => !t.deletedAt),
+    [tasks]
+  );
+
+  const trashedTasks = useMemo(
+    () =>
+      tasks.filter(t => {
+        if (!t.deletedAt) return false;
+        return Date.now() - new Date(t.deletedAt).getTime() < THIRTY_DAYS_MS;
+      }),
+    [tasks]
+  );
+
   const getFourWeeksAgoStr = () => {
     const d = new Date();
     d.setDate(d.getDate() - 28);
@@ -453,7 +473,7 @@ useEffect(() => {
     (selectedTask.completedDates && selectedTask.completedDates.includes(selectedInstanceDate))
   );
 
-  const draggedTaskObj = draggedTaskId ? tasks.find(t => t.id === draggedTaskId) : null;
+  const draggedTaskObj = draggedTaskId ? activeTasks.find(t => t.id === draggedTaskId) : null;
 
   const mapRawTask = (d) => {
     const mappedItem = mapFromDb(d);
@@ -473,7 +493,9 @@ useEffect(() => {
       aiQcResults: typeof d.ai_qc_results === 'string' ? JSON.parse(d.ai_qc_results) : (d.ai_qc_results || {}),
       inProgressDates: d.in_progress_dates || [],
       pausedDates: d.paused_dates || [],
-      createdBy: d.created_by || ''
+      createdBy: d.created_by || '',
+      deletedAt: d.deleted_at || null,
+      deletedBy: d.deleted_by || null
     };
   };
 
@@ -513,7 +535,7 @@ useEffect(() => {
         : await supabase
             .from('tasks')
             .select('*')
-            .or(`date.gte.${cutoffStr},date.is.null,status.neq.completed`);
+            .or(`date.gte.${cutoffStr},date.is.null,status.neq.completed,deleted_at.not.is.null`);
 
       if (error) {
         console.warn('Filtered task fetch failed, falling back to full fetch:', error.message);
@@ -851,7 +873,7 @@ useEffect(() => {
     let dbPayloads = [];
     
     const moveNote = `📅 Rescheduled to ${targetDate} by ${currentUserName} [${getCurrentTimestamp()}]`;
-    const taskToMove = tasks.find(t => t.id === taskId);
+    const taskToMove = activeTasks.find(t => t.id === taskId);
     if (taskToMove) {
       const notifyUsers = targetMemberName ? [targetMemberName] : (taskToMove.assignees || []);
       notifyUsers.forEach(assigneeName => {
@@ -1023,7 +1045,7 @@ useEffect(() => {
     if (!taskId) taskId = draggedTaskId;
     if (!sourceDate) sourceDate = draggedInstanceDate;
 
-    const task = tasks.find(t => t.id === taskId);
+    const task = activeTasks.find(t => t.id === taskId);
     setHoverSlot(null);
 
     if (!task) return;
@@ -1096,7 +1118,7 @@ useEffect(() => {
       return alert('You must have at least one company in the system.');
     }
 
-    const tasksUsingCompany = tasks.filter(t => t.company === nameToDelete);
+    const tasksUsingCompany = activeTasks.filter(t => t.company === nameToDelete);
     let deleteTasksToo = false;
 
     if (tasksUsingCompany.length > 0) {
@@ -1112,7 +1134,8 @@ useEffect(() => {
     setActiveCompanyFilters(prev => prev.filter(c => c !== nameToDelete));
 
     if (deleteTasksToo) {
-      const orphanUrls = tasksUsingCompany.flatMap(t => extractTaskProofUrls(t.comments));
+      const allCompanyTasks = tasks.filter(t => t.company === nameToDelete);
+      const orphanUrls = allCompanyTasks.flatMap(t => extractTaskProofUrls(t.comments));
       if (orphanUrls.length > 0) await deleteStorageUrls(orphanUrls);
       setTasks(prev => prev.filter(t => t.company !== nameToDelete));
       await supabase.from('tasks').delete().eq('company', nameToDelete);
@@ -1313,6 +1336,8 @@ useEffect(() => {
       requireAiQc,
       aiQcStatus: requireAiQc ? 'pending' : 'none',
       aiQcResults: {},
+      deletedAt: null,
+      deletedBy: null,
       comments: [`📌 Task Generated by ${currentUserName} [${getCurrentTimestamp()}]`] 
     };
 
@@ -1343,7 +1368,9 @@ useEffect(() => {
       ai_qc_status: newTask.aiQcStatus,
       in_progress_dates: [],
       paused_dates: [],
-      created_by: currentUserName
+      created_by: currentUserName,
+      deleted_at: null,
+      deleted_by: null
     };
 
     const { error } = await supabase.from('tasks').insert(dbPayload);
@@ -1486,19 +1513,26 @@ useEffect(() => {
     setIsEditing(false);
   };
 
+  // Soft-delete task into the 30-day Trash bin (preserves proof photos & history until permanently deleted)
   const handleDeleteTask = async (id) => {
     const taskToDelete = tasks.find(t => t.id === id);
-    setTasks(tasks.filter(t => t.id !== id));
+    const deletedAt = new Date().toISOString();
+    const deletedBy = currentUserName || 'Team Member';
 
-    if (taskToDelete?.comments) {
-      const proofUrls = extractTaskProofUrls(taskToDelete.comments);
-      if (proofUrls.length > 0) {
-        await deleteStorageUrls(proofUrls);
-      }
-    }
-    
-    const { error } = await supabase.from('tasks').delete().eq('id', id);
-    if (error) console.error('Supabase Delete Error:', error);
+    setTasks(prev =>
+      prev.map(t =>
+        String(t.id) === String(id)
+          ? { ...t, deletedAt, deletedBy }
+          : t
+      )
+    );
+
+    const { error } = await supabase
+      .from('tasks')
+      .update({ deleted_at: deletedAt, deleted_by: deletedBy })
+      .eq('id', id);
+
+    if (error) console.error('Supabase Soft-Delete Error:', error);
 
     if (taskToDelete && taskToDelete.assignees) {
       taskToDelete.assignees.forEach(assigneeName => {
@@ -1506,9 +1540,9 @@ useEffect(() => {
           'userName', 
           assigneeName, 
           'delete',
-          `🗑️ Cancelled: "${taskToDelete.title}" removed from queue`,
-          '🗑️ Task Cancelled',
-          `"${taskToDelete.title}" was removed from your queue.`,
+          `🗑️ Moved to Trash: "${taskToDelete.title}" (recoverable for 30 days)`,
+          '🗑️ Task Removed',
+          `"${taskToDelete.title}" was moved to the 30-day Trash bin.`,
           null,
           null
         );
@@ -1516,6 +1550,154 @@ useEffect(() => {
     }
 
     setSelectedTask(null);
+  };
+
+  const handleRestoreTask = async (task) => {
+    const { error } = await supabase
+      .from('tasks')
+      .update({ deleted_at: null, deleted_by: null })
+      .eq('id', task.id);
+
+    if (error) return alert(`Restore failed: ${error.message}`);
+
+    setTasks(prev =>
+      prev.map(t =>
+        String(t.id) === String(task.id)
+          ? { ...t, deletedAt: null, deletedBy: null }
+          : t
+      )
+    );
+  };
+
+  const handlePermanentDeleteTask = async (taskId) => {
+    const target = tasks.find(t => String(t.id) === String(taskId));
+    if (target?.comments) {
+      const proofUrls = extractTaskProofUrls(target.comments);
+      if (proofUrls.length > 0) {
+        await deleteStorageUrls(proofUrls);
+      }
+    }
+
+    const { error } = await supabase.from('tasks').delete().eq('id', taskId);
+    if (error) return alert(`Permanent delete failed: ${error.message}`);
+    setTasks(prev => prev.filter(t => String(t.id) !== String(taskId)));
+  };
+
+  const handleEmptyExpiredTrash = async () => {
+    const cutoffIso = new Date(Date.now() - THIRTY_DAYS_MS).toISOString();
+    const expiredTasks = tasks.filter(
+      t => t.deletedAt && new Date(t.deletedAt).toISOString() < cutoffIso
+    );
+
+    const orphanUrls = expiredTasks.flatMap(t => extractTaskProofUrls(t.comments));
+    if (orphanUrls.length > 0) {
+      await deleteStorageUrls(orphanUrls);
+    }
+
+    await supabase
+      .from('tasks')
+      .delete()
+      .not('deleted_at', 'is', null)
+      .lt('deleted_at', cutoffIso);
+
+    setTasks(prev =>
+      prev.filter(t => !t.deletedAt || new Date(t.deletedAt).toISOString() >= cutoffIso)
+    );
+  };
+
+  const handleConfirmMergeTasks = async (sourceTasks, newTitle) => {
+    if (userRole !== 'admin' || sourceTasks.length < 2) return;
+
+    const primary = sourceTasks[0];
+    const nowStamp = getCurrentTimestamp();
+
+    const combinedDesc = sourceTasks
+      .filter(t => (t.desc || '').trim())
+      .map(t => `[${t.title}]: ${t.desc.trim()}`)
+      .join('\n\n');
+
+    const combinedComments = [
+      ...sourceTasks.flatMap(t =>
+        (Array.isArray(t.comments) ? t.comments : []).map(c =>
+          c.startsWith('[From ') ? c : `[From "${t.title}"] ${c}`
+        )
+      ),
+      `🔀 Merged ${sourceTasks.length} tasks (${sourceTasks.map(t => `"${t.title}"`).join(', ')}) by ${currentUserName} [${nowStamp}]`
+    ];
+
+    const combinedChecklist = sourceTasks.flatMap((t, tIdx) =>
+      (Array.isArray(t.checklist) ? t.checklist : []).map((item, iIdx) => ({
+        ...item,
+        id: `mrg-${Date.now()}-${tIdx}-${iIdx}`,
+        text: item.text || item.label || ''
+      }))
+    );
+
+    const combinedAssignees = Array.from(
+      new Set(sourceTasks.flatMap(t => (Array.isArray(t.assignees) ? t.assignees : [])))
+    );
+
+    const mergedAiQcResults = Object.assign(
+      {},
+      ...sourceTasks.map(t => (t.aiQcResults && typeof t.aiQcResults === 'object' ? t.aiQcResults : {}))
+    );
+
+    const mergedTask = {
+      ...primary,
+      id: generateTaskId(),
+      title: newTitle,
+      desc: combinedDesc,
+      assignees: combinedAssignees,
+      priority: sourceTasks.some(t => t.priority === 'High') ? 'High' : primary.priority || 'Standard',
+      requireChecklist: sourceTasks.some(t => t.requireChecklist) || combinedChecklist.length > 0,
+      checklist: combinedChecklist,
+      requiresPhoto: sourceTasks.some(t => t.requiresPhoto),
+      requiresComment: sourceTasks.some(t => t.requiresComment),
+      requireAiQc: sourceTasks.some(t => t.requireAiQc),
+      allowAssigneeDeadlineChange: sourceTasks.every(t => t.allowAssigneeDeadlineChange !== false),
+      notifyOnComplete: sourceTasks.some(t => t.notifyOnComplete !== false),
+      notifyOnComment: sourceTasks.some(t => t.notifyOnComment !== false),
+      notifyOnDeadlineChange: sourceTasks.some(t => t.notifyOnDeadlineChange !== false),
+      notifyOnTaskCreated: sourceTasks.some(t => t.notifyOnTaskCreated !== false),
+      aiQcResults: mergedAiQcResults,
+      comments: combinedComments,
+      createdBy: currentUserName || primary.createdBy,
+      deletedAt: null,
+      deletedBy: null
+    };
+
+    const dbPayload = {
+      ...mapToDb(mergedTask),
+      require_checklist: mergedTask.requireChecklist,
+      checklist: mergedTask.checklist,
+      property_name: mergedTask.propertyName || '',
+      unit_name: mergedTask.unitName || '',
+      require_ai_qc: Boolean(mergedTask.requireAiQc),
+      ai_qc_status: mergedTask.aiQcStatus || 'none',
+      deleted_at: null,
+      deleted_by: null
+    };
+
+    const { error: insErr } = await supabase.from('tasks').insert(dbPayload);
+    if (insErr) return alert(`Merge failed: ${insErr.message}`);
+
+    const deletedAt = new Date().toISOString();
+    const deletedBy = `${currentUserName} (Merged into "${newTitle}")`;
+    const sourceIds = sourceTasks.map(t => t.id);
+
+    await supabase
+      .from('tasks')
+      .update({ deleted_at: deletedAt, deleted_by: deletedBy })
+      .in('id', sourceIds);
+
+    setTasks(prev => [
+      mergedTask,
+      ...prev.map(t =>
+        sourceIds.includes(t.id) ? { ...t, deletedAt, deletedBy } : t
+      )
+    ]);
+
+    alert(`✓ Merged ${sourceTasks.length} tasks into "${newTitle}"!`);
   };
 
   const handlePostOpenComment = async (id) => {
@@ -1692,7 +1874,6 @@ useEffect(() => {
       }
     }
 
-    // Check if this specific room uses a Custom Individual Room Timeline
     if (selectedTask.icalUnitId) {
       const { data: liveUnit } = await supabase
         .from('property_units')
@@ -1711,7 +1892,6 @@ useEffect(() => {
       const nextStage = liveStages[nextStageIdx];
       const stageTargetDate = selectedInstanceDate || selectedTask.date || todayStrForCompletion;
 
-      // Check 30-minute pre-check-in cutoff if this stage requires room access on a same-day turn
       let blockedByCheckinCutoff = false;
       let currentAzTimeLabel = '';
 
@@ -1769,7 +1949,6 @@ useEffect(() => {
           }).catch(() => {});
         }
       } else {
-        // Fetch live template for next stage
         let nextTpl = null;
         if (nextStage.templateId) {
           const { data: tplById } = await supabase
@@ -1860,6 +2039,8 @@ useEffect(() => {
           requireAiQc: Boolean(nextTpl?.require_ai_qc ?? false),
           aiQcStatus: nextTpl?.require_ai_qc ? 'pending' : 'none',
           aiQcResults: {},
+          deletedAt: null,
+          deletedBy: null,
           comments: [
             `⛓️ Workflow Stage ${nextStageIdx + 1} of ${liveStages.length} auto-spawned after "${selectedTask.title}" was completed by ${currentUserName} [${getCurrentTimestamp()}]`
           ]
@@ -1976,6 +2157,8 @@ useEffect(() => {
         unitName: '',
         requireAiQc: false,
         aiQcStatus: 'none',
+        deletedAt: null,
+        deletedBy: null,
         comments: [
           `📌 Sub-task deployed by ${currentUserName} upon completion of "${selectedTask.title}" [${getCurrentTimestamp()}]`,
           ...attachmentNotes
@@ -2014,6 +2197,8 @@ useEffect(() => {
         status: 'pending',
         isOverdue: false,
         aiQcStatus: selectedTask.requireAiQc ? 'pending' : 'none',
+        deletedAt: null,
+        deletedBy: null,
         comments: [`🔄 Interval series re-deployed ${selectedTask.cadenceDays || 14} days after completion [${getCurrentTimestamp()}]`]
       };
       payloadQueue.push({ action: 'insert', data: nextInstanceTask });
@@ -2068,6 +2253,8 @@ useEffect(() => {
         unitName: '',
         requireAiQc: false,
         aiQcStatus: 'none',
+        deletedAt: null,
+        deletedBy: null,
         comments: [`⚙️ Pre-configured workflow step triggered by "${selectedTask.title}" [${getCurrentTimestamp()}]`]
       };
       payloadQueue.push({ action: 'insert', data: chainedTask });
@@ -2098,7 +2285,9 @@ useEffect(() => {
         workflow_stages: p.data.workflowStages || [],
         same_day_checkin_time: p.data.sameDayCheckinTime || null,
         require_ai_qc: Boolean(p.data.requireAiQc),
-        ai_qc_status: p.data.aiQcStatus || 'none'
+        ai_qc_status: p.data.aiQcStatus || 'none',
+        deleted_at: null,
+        deleted_by: null
       };
       await supabase.from('tasks').insert(dbPayload);
     }
@@ -2190,6 +2379,8 @@ useEffect(() => {
         parentTaskId: target.id,
         parentTaskTitle: target.title,
         parentInstanceDate: instanceDate,
+        deletedAt: null,
+        deletedBy: null,
         comments: [...(target.comments || []), reopenNote]
       };
 
@@ -2353,7 +2544,7 @@ useEffect(() => {
     ? teamMembers.filter(m => activeEmployeeFilters.includes(m.name) && !hiddenMembers.includes(m.name))
     : teamMembers.filter(m => m.name === currentUserName);
 
-  const visibleTasks = tasks.filter(t => {
+  const visibleTasks = activeTasks.filter(t => {
     if (!t || !t.assignees) return false;
     
     if (hiddenCompanies.includes(t.company)) return false;
@@ -2372,14 +2563,14 @@ useEffect(() => {
     return isAssigneeMatch && isCompanyMatch && isSearchMatch;
   });
 
-  const backlogTasks = tasks.filter(t => !t.isLongTerm && (!t.assignees || t.assignees.length === 0) && t.status !== 'completed' && activeCompanyFilters.includes(t.company) && !hiddenCompanies.includes(t.company));
+  const backlogTasks = activeTasks.filter(t => !t.isLongTerm && (!t.assignees || t.assignees.length === 0) && t.status !== 'completed' && activeCompanyFilters.includes(t.company) && !hiddenCompanies.includes(t.company));
   
   const longTermTasks = visibleTasks.filter(t => t.isLongTerm && t.status !== 'completed' && (userRole === 'admin' || !isTaskPastDue(t)));
 
   const overdueTasks = visibleTasks.filter(t => isTaskPastDue(t));
 
   const searchResults = {
-    tasks: tasks.filter(t => {
+    tasks: activeTasks.filter(t => {
       const matchesSearch = searchQuery.trim() && !hiddenCompanies.includes(t.company) && (
         (t.title && t.title.toLowerCase().includes(searchQuery.toLowerCase())) ||
         (t.desc && t.desc.toLowerCase().includes(searchQuery.toLowerCase())) ||
@@ -2467,7 +2658,7 @@ useEffect(() => {
           hideToolsBtn={hideToolsBtn}
         />
 
-      {/* TEAM MEMBER & COMPANY FILTER BAR */}
+        {/* TEAM MEMBER & COMPANY FILTER BAR */}
         {currentView !== 'inventory' && currentView !== 'tools' && (
           <FilterBar 
             currentView={currentView}
@@ -2483,6 +2674,30 @@ useEffect(() => {
             setActiveCompanyFilters={setActiveCompanyFilters}
             setActiveEmployeeFilters={setActiveEmployeeFilters}
           />
+        )}
+
+        {/* MERGE & 30-DAY TRASH ACTION BAR */}
+        {currentView !== 'inventory' && currentView !== 'tools' && currentView !== 'create' && (
+          <div className="flex items-center justify-end gap-2 mb-3">
+            {userRole === 'admin' && (
+              <button
+                type="button"
+                onClick={() => setIsMergeOpen(true)}
+                className="px-3 py-1.5 text-xs font-bold bg-white hover:bg-gray-100 text-gray-800 border border-gray-300 rounded-lg shadow-2xs transition flex items-center gap-1.5"
+              >
+                <span>🔀</span>
+                <span>Merge Tasks</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsTrashOpen(true)}
+              className="px-3 py-1.5 text-xs font-bold bg-white hover:bg-gray-100 text-gray-800 border border-gray-300 rounded-lg shadow-2xs transition flex items-center gap-1.5"
+            >
+              <span>🗑️</span>
+              <span>Trash ({trashedTasks.length})</span>
+            </button>
+          </div>
         )}
 
         {/* ADMIN-ONLY TODAY'S QUICK VIEW STRIP */}
@@ -2704,7 +2919,7 @@ useEffect(() => {
           />
         )}
 
-{/* TOOLS HUB VIEW */}
+        {/* TOOLS HUB VIEW */}
         {currentView === 'tools' && (
           <ToolsHub
             userRole={userRole}
@@ -2773,7 +2988,7 @@ useEffect(() => {
           setIsDraggingFile={setIsDraggingFile} handleFileUpload={handleFileUpload} additionalNote={additionalNote} setAdditionalNote={setAdditionalNote}
           handleAppendNote={handleAppendNote} handleSaveChanges={handleSaveChanges} handleDeleteTask={handleDeleteTask} handleReopenTask={handleReopenTask}
           handleInitiateCompletion={handleInitiateCompletion} handleOpenModal={handleOpenModal} isTaskPastDue={isTaskPastDue}
-          getCurrentTimestamp={getCurrentTimestamp} tasks={tasks} setTasks={setTasks} dispatchNotification={dispatchNotification} renderComment={renderComment}
+          getCurrentTimestamp={getCurrentTimestamp} tasks={activeTasks} setTasks={setTasks} dispatchNotification={dispatchNotification} renderComment={renderComment}
           requireChecklist={requireChecklist} setRequireChecklist={setRequireChecklist} checklist={checklist} 
           handleAddChecklistItem={handleAddChecklistItem} handleUpdateChecklistItem={handleUpdateChecklistItem} 
           handleRemoveChecklistItem={handleRemoveChecklistItem} handleToggleChecklistItem={handleToggleChecklistItem}
@@ -2844,7 +3059,8 @@ useEffect(() => {
           setHideInventoryBtn={setHideInventoryBtn}
           hideSupplyBtn={hideSupplyBtn}
           setHideSupplyBtn={setHideSupplyBtn}
-          hideToolsBtn={hideToolsBtn} setHideToolsBtn={setHideToolsBtn}
+          hideToolsBtn={hideToolsBtn}
+          setHideToolsBtn={setHideToolsBtn}
         />
 
         {/* GLOBAL SUPPLY REQUEST MODAL */}
@@ -2857,6 +3073,27 @@ useEffect(() => {
           onSubmitted={() => {}}
           dispatchNotification={dispatchNotification}
         />
+
+        {/* 30-DAY RECOVERY TRASH BIN MODAL */}
+        <TrashBinModal
+          isOpen={isTrashOpen}
+          onClose={() => setIsTrashOpen(false)}
+          trashedTasks={trashedTasks}
+          isAdmin={userRole === 'admin'}
+          onRestoreTask={handleRestoreTask}
+          onPermanentDeleteTask={handlePermanentDeleteTask}
+          onEmptyExpiredTrash={handleEmptyExpiredTrash}
+        />
+
+        {/* ADMIN MERGE TASKS MODAL */}
+        {userRole === 'admin' && (
+          <MergeTasksModal
+            isOpen={isMergeOpen}
+            onClose={() => setIsMergeOpen(false)}
+            activeTasks={activeTasks}
+            onConfirmMerge={handleConfirmMergeTasks}
+          />
+        )}
 
       </div>
     </div>
