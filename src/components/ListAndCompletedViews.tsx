@@ -26,7 +26,10 @@ export default function ListAndCompletedViews({
   isTaskPastDue,
   isTaskDueToday,
   renderPriorityPill,
-  getMemberConfig
+  getMemberConfig,
+  hasLoadedFullHistory,
+  isLoadingHistory,
+  onLoadOlderHistory
 }) {
   return (
     <div className="flex-col flex gap-6 overflow-y-auto pr-2">
@@ -80,8 +83,8 @@ export default function ListAndCompletedViews({
                   if(t.company === company) {
                     weekDates.forEach(wd => {
                       if (isTaskActiveOnDay(t, wd.dayOfWeekStr, wd.dateStr) && !isTaskPastDue(t)) {
-                    compWeekTasks.push({ ...t, instanceDate: wd.dateStr, instanceDay: wd.dayOfWeekStr });
-                  }
+                        compWeekTasks.push({ ...t, instanceDate: wd.dateStr, instanceDay: wd.dayOfWeekStr });
+                      }
                       if (isTaskCompletedOnDay(t, wd.dateStr)) {
                         compWeekCompleted.push({ ...t, instanceDate: wd.dateStr, instanceDay: wd.dayOfWeekStr });
                       }
@@ -250,6 +253,26 @@ export default function ListAndCompletedViews({
                 </div>
               )}
             </div>
+          )}
+        </div>
+      )}
+
+      {currentView === 'completed' && (
+        <div className="bg-white p-3.5 rounded-lg border border-gray-200 flex items-center justify-between flex-wrap gap-3 mt-2 shadow-2xs">
+          <span className="text-xs text-gray-600">
+            {hasLoadedFullHistory
+              ? 'Showing all archived completed tasks.'
+              : 'Showing completed tasks from the last 90 days to keep Tasky fast.'}
+          </span>
+          {!hasLoadedFullHistory && (
+            <button
+              type="button"
+              disabled={isLoadingHistory}
+              onClick={onLoadOlderHistory}
+              className="bg-[#333333] hover:bg-black text-white px-3.5 py-1.5 rounded text-xs font-bold transition disabled:opacity-50"
+            >
+              {isLoadingHistory ? '⏳ Loading Archive...' : '📂 Load Older Completed Tasks (> 90 Days)'}
+            </button>
           )}
         </div>
       )}

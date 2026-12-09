@@ -343,7 +343,24 @@ export default function App() {
         task_date: taskDate,
         read: false
       });
-      if (error) console.error("Error saving notification to DB:", error);
+      if (error) {
+        console.error("Error saving notification to DB:", error);
+      } else {
+        const { data: overflow } = await supabase
+          .from('notifications')
+          .select('id')
+          .eq('target_type', targetType)
+          .eq('target_value', targetValue)
+          .order('created_at', { ascending: false })
+          .range(50, 200);
+
+        if (overflow && overflow.length > 0) {
+          await supabase
+            .from('notifications')
+            .delete()
+            .in('id', overflow.map(n => n.id));
+        }
+      }
     }
   };
 
@@ -459,9 +476,9 @@ export default function App() {
     [tasks]
   );
 
-  const getFourWeeksAgoStr = () => {
+  const getNinetyDaysAgoStr = () => {
     const d = new Date();
-    d.setDate(d.getDate() - 28);
+    d.setDate(d.getDate() - 90);
     return formatDateKey(d);
   };
 
@@ -503,7 +520,7 @@ export default function App() {
     if (hasLoadedFullHistory || isLoadingHistory || !session) return;
     setIsLoadingHistory(true);
     try {
-      const cutoffStr = getFourWeeksAgoStr();
+      const cutoffStr = getNinetyDaysAgoStr();
       const { data, error } = await supabase
         .from('tasks')
         .select('*')
@@ -529,7 +546,7 @@ export default function App() {
     if (!session) return;
 
     const fetchCloudData = async () => {
-      const cutoffStr = getFourWeeksAgoStr();
+      const cutoffStr = getNinetyDaysAgoStr();
       let { data, error } = hasLoadedFullHistory
         ? await supabase.from('tasks').select('*')
         : await supabase
@@ -590,18 +607,17 @@ export default function App() {
   useEffect(() => {
     if (!session || hasLoadedFullHistory) return;
 
-    const cutoffStr = getFourWeeksAgoStr();
+    const cutoffStr = getNinetyDaysAgoStr();
     const viewingDateStr = formatDateKey(currentDate);
 
     const needsArchive =
-      currentView === 'completed' ||
       (searchQuery && searchQuery.trim().length > 0) ||
       (viewingDateStr && viewingDateStr < cutoffStr);
 
     if (needsArchive) {
       loadOlderTaskHistory();
     }
-  }, [session, currentView, searchQuery, currentDate, hasLoadedFullHistory]);
+  }, [session, searchQuery, currentDate, hasLoadedFullHistory]);
   
   const masterCompanyList = [...new Set(companies)];
 
@@ -2825,6 +2841,9 @@ export default function App() {
             isTaskDueToday={isTaskDueToday}
             renderPriorityPill={renderPriorityPill}
             getMemberConfig={getMemberConfig}
+            hasLoadedFullHistory={hasLoadedFullHistory}
+            isLoadingHistory={isLoadingHistory}
+            onLoadOlderHistory={loadOlderTaskHistory}
           />
         )}
 
