@@ -7,6 +7,8 @@ import TeamGovernanceSection from './settings/TeamGovernanceSection';
 import CompanyManagementSection from './settings/CompanyManagementSection';
 import PropertiesQcModal from './settings/PropertiesQcModal';
 
+const CLOUDFLARE_WORKER_URL = 'https://tasky-api.alejandro30425.workers.dev';
+
 export default function SettingsModal({
   isSettingsOpen,
   setIsSettingsOpen,
@@ -61,8 +63,92 @@ export default function SettingsModal({
 
   const [isQcManagerOpen, setIsQcManagerOpen] = useState(false);
 
+  // Cloudflare R2 Offload State
+  const [isCheckingR2, setIsCheckingR2] = useState(false);
+  const [isOffloadingR2, setIsOffloadingR2] = useState(false);
+  const [r2StatusText, setR2StatusText] = useState('');
+
   const loggedInUserObj = teamMembers.find(m => m.name === currentUserName) || teamMembers[0];
   const targetMemberObj = teamMembers.find(m => m.name === (loggedInUserObj?.dispatch_target_name || currentUserName)) || teamMembers[0];
+
+  const handleDryRunOneMonthOffload = async () => {
+    setIsCheckingR2(true);
+    setR2StatusText('Checking Supabase storage for photos older than 30 days...');
+    try {
+      const res = await fetch(`${CLOUDFLARE_WORKER_URL}/offload-photos?days=30&dryRun=true`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Dry run check failed');
+
+      setR2StatusText(
+        data.totalEligibleInSupabase === 0
+          ? '✓ All caught up — 0 photos older than 30 days found in Supabase.'
+          : `Found ${data.totalEligibleInSupabase} photo(s) older than 30 days (${data.totalEligibleMB} MB) ready to move to R2.`
+      );
+    } catch (err) {
+      setR2StatusText(`⚠️ Check failed: ${err.message}`);
+    } finally {
+      setIsCheckingR2(false);
+    }
+  };
+
+  const handleRunOneMonthOffload = async () => {
+    if (
+      !window.confirm(
+        'Move all task photos older than 1 month (30 days) from Supabase to Cloudflare R2?\n\nAll photos remain viewable inside completed tasks, and Supabase storage space will be freed automatically.'
+      )
+    ) {
+      return;
+    }
+
+    setIsOffloadingR2(true);
+    let totalMoved = 0;
+    let totalFailed = 0;
+    let totalFreedMB = 0;
+    let keepGoing = true;
+    let safetyLoops = 0;
+
+    try {
+      while (keepGoing && safetyLoops < 100) {
+        safetyLoops++;
+        setR2StatusText(
+          totalMoved > 0
+            ? `⏳ Moving batch ${safetyLoops}... (${totalMoved} moved so far, ${totalFreedMB.toFixed(2)} MB freed)`
+            : '⏳ Scanning & moving first batch to Cloudflare R2...'
+        );
+
+        const res = await fetch(`${CLOUDFLARE_WORKER_URL}/offload-photos`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ days: 30, limit: 12 })
+        });
+
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Offload request failed');
+
+        totalMoved += data.movedCount || 0;
+        totalFailed += data.failedCount || 0;
+        totalFreedMB += Number(data.freedMB || 0);
+
+        if ((data.remainingEligibleInSupabase || 0) <= 0 || (data.movedCount || 0) === 0) {
+          keepGoing = false;
+        }
+      }
+
+      const summary =
+        totalMoved === 0 && totalFailed === 0
+          ? '✓ No photos older than 30 days needed to be moved.'
+          : `✓ Offload complete! Moved ${totalMoved} photo(s) to Cloudflare R2 (${totalFreedMB.toFixed(2)} MB freed in Supabase)${totalFailed > 0 ? ` • ${totalFailed} failed` : ''}.`;
+
+      setR2StatusText(summary);
+      alert(summary);
+    } catch (err) {
+      const errMsg = `⚠️ Offload stopped after ${totalMoved} photo(s): ${err.message}`;
+      setR2StatusText(errMsg);
+      alert(errMsg);
+    } finally {
+      setIsOffloadingR2(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-end p-4 z-50" onMouseDown={() => setIsSettingsOpen(false)}>
@@ -243,6 +329,51 @@ export default function SettingsModal({
               setEditingCompany={setEditingCompany}
               handleDeleteCompany={handleDeleteCompany}
             />
+
+            {/* CLOUDFLARE R2 COLD STORAGE ARCHIVE */}
+            <div className="bg-white p-4 rounded-lg border border-orange-300 flex flex-col gap-2.5 shadow-2xs">
+              <div className="flex items-center justify-between gap-2 flex-wrap border-b border-gray-100 pb-1.5">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-base">☁️</span>
+                  <h4 className="font-bold text-xs uppercase tracking-wider text-orange-950">
+                    Cloudflare R2 Photo Archive
+                  </h4>
+                </div>
+                <span className="text-[10px] font-bold bg-orange-100 text-orange-900 px-2 py-0.5 rounded">
+                  Auto-Offload: &gt; 1 Year
+                </span>
+              </div>
+
+              <p className="text-[11px] text-gray-600 leading-relaxed">
+                Photos older than <strong>1 year (365 days)</strong> are automatically migrated to your 10 GB Cloudflare R2 bucket daily so Supabase storage stays free. Use the manual test button below to offload photos older than <strong>1 month (30 days)</strong> anytime.
+              </p>
+
+              {r2StatusText && (
+                <div className="bg-orange-50/70 border border-orange-200 rounded px-2.5 py-2 text-[11px] font-semibold text-orange-950">
+                  {r2StatusText}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isCheckingR2 || isOffloadingR2}
+                  onClick={handleDryRunOneMonthOffload}
+                  className="bg-gray-100 hover:bg-gray-200 text-gray-800 border border-gray-300 px-3 py-2 rounded text-xs font-bold transition disabled:opacity-50"
+                >
+                  {isCheckingR2 ? 'Checking...' : '🔍 Preview (> 1 Month)'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isOffloadingR2 || isCheckingR2}
+                  onClick={handleRunOneMonthOffload}
+                  className="flex-1 bg-orange-600 hover:bg-orange-700 text-white px-4 py-2 rounded text-xs font-bold shadow-2xs transition disabled:opacity-50"
+                >
+                  {isOffloadingR2 ? '⏳ Offloading Photos to R2...' : '☁️ Offload All Photos (> 1 Month) to Cloudflare'}
+                </button>
+              </div>
+            </div>
           </>
         )}
       </div>
