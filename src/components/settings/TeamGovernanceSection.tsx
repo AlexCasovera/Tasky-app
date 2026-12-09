@@ -45,7 +45,7 @@ export default function TeamGovernanceSection({
     setMemberSupplyAccess(Boolean(member.supplySheetAccess));
     setMemberAllowInProgress(Boolean(member.allowInProgress || member.allow_in_progress));
     setMemberMeetingNotesAccess(Boolean(member.meetingNotesAccess || member.meeting_notes_access));
-    setMemberReceiptScannerAccess(Boolean(member.receiptScannerAccess || member.receiptScannerAccess));
+    setMemberReceiptScannerAccess(Boolean(member.receiptScannerAccess || member.receipt_scanner_access));
     const rawComps = member.supplySheetCompanies || [];
     setMemberSupplyCompanies(Array.isArray(rawComps) ? rawComps : JSON.parse(rawComps || '[]'));
   };
@@ -106,27 +106,14 @@ export default function TeamGovernanceSection({
         supplySheetCompanies: memberSupplyCompanies
       };
 
-      let response;
-      try {
-        response = await fetch(`${API_BASE_URL}/api/manage-user`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`
-          },
-          body: JSON.stringify(payload)
-        });
-        if (response.status === 404) throw new Error('Primary endpoint 404');
-      } catch {
-        response = await fetch('/api/manage-user', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`
-          },
-          body: JSON.stringify(payload)
-        });
-      }
+      const response = await fetch(`${API_BASE_URL}/api/router?route=manage-user`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`
+        },
+        body: JSON.stringify(payload)
+      });
 
       const rawText = await response.text();
       let data;

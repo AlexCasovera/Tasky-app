@@ -216,7 +216,7 @@ export default function InventoryDashboard({ companiesData, currentProfile, user
 
         let sent = false;
         try {
-          const res = await fetch('https://tasky-app-gilt.vercel.app/api/inventory-alert', {
+          const res = await fetch('https://tasky-app-gilt.vercel.app/api/router?route=inventory-alert', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
@@ -226,7 +226,7 @@ export default function InventoryDashboard({ companiesData, currentProfile, user
 
         if (!sent) {
           try {
-            const localRes = await fetch('/api/inventory-alert', {
+            const localRes = await fetch('/api/router?route=inventory-alert', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(payload)
