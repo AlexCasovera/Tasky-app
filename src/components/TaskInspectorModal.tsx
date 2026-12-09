@@ -914,7 +914,15 @@ export default function TaskInspectorModal({
                 <h4 className="font-bold text-xs uppercase tracking-wider text-gray-500 mb-2">Required Checklist</h4>
                 <div className="flex flex-col gap-1.5">
                   {selectedTask.checklist.map((item) => {
-                    const isChecked = (item.completedDates || []).includes(selectedInstanceDate);
+                    const itemDates = item.completedDates || [];
+                    const isChecked =
+                      selectedTask.recurrenceType === 'once'
+                        ? itemDates.length > 0
+                        : itemDates.includes(selectedInstanceDate) ||
+                          (isCurrentInstanceCompleted &&
+                            (itemDates.includes(selectedTask.date) ||
+                              (selectedTask.completedDates || []).some((d) => itemDates.includes(d))));
+
                     return (
                       <label key={item.id} className={`flex items-start gap-2 p-2 rounded border cursor-pointer transition ${isChecked ? 'bg-green-50 border-green-200' : 'bg-gray-50 border-gray-200 hover:bg-gray-100'}`}>
                         <input 
