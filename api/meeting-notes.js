@@ -4,7 +4,20 @@ import webpush from 'web-push';
 
 export const maxDuration = 300;
 
-const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+// Highest free tier first -> lighter free fallbacks
+const FREE_MEETING_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite'
+];
+
+// Paid Tier 1 flagship models — used ONLY if all free models fail or hit quota
+const PAID_MEETING_MODELS = [
+  'gemini-4-carbon',
+  'gemini-3.1-pro-preview',
+  'gemini-4-hydrogen'
+];
 
 const VAPID_PUBLIC_KEY =
   process.env.VAPID_PUBLIC_KEY ||
@@ -18,44 +31,31 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 }
 
-async function getConfiguredModels(supabase) {
-  if (!supabase) return DEFAULT_MODELS;
-  try {
-    const { data } = await supabase
-      .from('app_config')
-      .select('value')
-      .eq('key', 'gemini_models')
-      .single();
-
-    if (data?.value) {
-      const parsed = data.value
-        .split(',')
-        .map(m => m.trim())
-        .filter(Boolean);
-      if (parsed.length > 0) return parsed;
-    }
-  } catch {
-    // Fall back to defaults
-  }
-  return DEFAULT_MODELS;
-}
-
-async function discoverFlashModels(apiKey) {
+async function discoverAvailableModels(apiKey, preferPro = true) {
   try {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
     if (!res.ok) return [];
     const json = await res.json();
-    return (json.models || [])
+    const candidates = (json.models || [])
       .filter(
         m =>
           Array.isArray(m.supportedGenerationMethods) &&
           m.supportedGenerationMethods.includes('generateContent') &&
-          m.name?.includes('flash') &&
           !m.name.includes('embedding') &&
-          !m.name.includes('tts')
+          !m.name.includes('tts') &&
+          !m.name.includes('image') &&
+          !m.name.includes('live') &&
+          !m.name.includes('transcribe')
       )
-      .map(m => m.name.replace(/^models\//, ''))
-      .slice(0, 3);
+      .map(m => m.name.replace(/^models\//, ''));
+
+    if (preferPro) {
+      const strong = candidates.filter(
+        n => n.includes('carbon') || n.includes('hydrogen') || n.includes('pro') || n.includes('flash')
+      );
+      return strong.slice(0, 4);
+    }
+    return candidates.filter(n => n.includes('flash')).slice(0, 3);
   } catch {
     return [];
   }
@@ -205,8 +205,14 @@ export default async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  const apiKeys = [process.env.GEMINI_FREE_API_KEY, process.env.GEMINI_API_KEY].filter(Boolean);
-  if (apiKeys.length === 0) {
+  const freeKey = process.env.GEMINI_FREE_API_KEY;
+  const paidKey = process.env.GEMINI_API_KEY;
+
+  const keyPlans = [];
+  if (freeKey) keyPlans.push({ key: freeKey, models: FREE_MEETING_MODELS, tierLabel: 'free' });
+  if (paidKey && paidKey !== freeKey) keyPlans.push({ key: paidKey, models: PAID_MEETING_MODELS, tierLabel: 'paid' });
+
+  if (keyPlans.length === 0) {
     return res.status(500).json({ error: 'GEMINI_FREE_API_KEY or GEMINI_API_KEY is not set in Vercel environment variables.' });
   }
 
@@ -221,7 +227,9 @@ export default async function handler(req, res) {
   const {
     meetingId = '',
     createdBy = '',
-    audioUrl,
+    audioUrl = '',
+    existingTranscript = '',
+    reanalyzeTranscript = false,
     mimeType = 'audio/webm',
     storagePath = '',
     meetingTitle = '',
@@ -230,76 +238,94 @@ export default async function handler(req, res) {
     todayDate = new Date().toISOString().split('T')[0]
   } = req.body || {};
 
-  if (!audioUrl) {
-    return res.status(400).json({ error: 'Missing audioUrl.' });
+  if (!audioUrl && !(reanalyzeTranscript && existingTranscript.trim())) {
+    return res.status(400).json({ error: 'Missing audioUrl or transcript to analyze.' });
   }
 
   let uploadedGeminiFile = null;
-  let activeKeyUsed = apiKeys[0];
+  let activeKeyUsed = keyPlans[0].key;
   let succeeded = false;
 
   try {
-    const audioRes = await fetch(audioUrl);
-    if (!audioRes.ok) {
-      throw new Error(`Could not fetch uploaded audio (${audioRes.status}).`);
-    }
+    let rawBuffer = null;
+    let cleanMime = 'audio/webm';
 
-    const rawBuffer = Buffer.from(await audioRes.arrayBuffer());
-    const cleanMime = (mimeType || audioRes.headers.get('content-type') || 'audio/webm').split(';')[0].trim();
+    if (!reanalyzeTranscript && audioUrl) {
+      const audioRes = await fetch(audioUrl);
+      if (!audioRes.ok) {
+        throw new Error(`Could not fetch uploaded audio (${audioRes.status}).`);
+      }
+      rawBuffer = Buffer.from(await audioRes.arrayBuffer());
+      cleanMime = (mimeType || audioRes.headers.get('content-type') || 'audio/webm').split(';')[0].trim();
+    }
 
     const memberListStr = teamMembers.length > 0 ? teamMembers.join(', ') : 'None provided';
     const companyListStr = companies.length > 0 ? companies.join(', ') : 'None provided';
 
-    const promptText = `You are an executive assistant taking structured meeting notes for an operations team using Tasky.
+    const promptText = `You are a thorough, detail-oriented executive operations assistant taking comprehensive meeting notes for a property & operations team using Tasky.
 Today's date is ${todayDate}.
 ${meetingTitle ? `Meeting Title Hint: "${meetingTitle}"` : ''}
 
 Known Team Members: ${memberListStr}
 Known Companies: ${companyListStr}
 
-Listen carefully to the entire meeting recording and return a JSON object with:
-1. "suggested_title": A concise, clear meeting title (use the hint if provided and relevant, otherwise generate one from the topic).
-2. "summary": A clean, well-organized summary of the meeting with key discussion points and decisions made (use bullet points with "• " and blank lines between sections for readability).
-3. "action_items": An array of concrete, actionable follow-up tasks or appointments mentioned in the meeting. For each item:
-   - "title": Short, actionable task title.
-   - "description": Specific context/details from the meeting needed to complete the task.
+CRITICAL COMPLETENESS INSTRUCTIONS:
+- Analyze the ENTIRE meeting from the very first minute through the final second—do NOT stop summarizing or extracting tasks after the opening topics.
+- Be thorough, detailed, and specific. Never write vague 2-bullet summaries. Capture every topic discussed, every decision made, every blocker/constraint raised, and every operational detail.
+- Be AGGRESSIVE and EXHAUSTIVE with action items: extract EVERY concrete task, follow-up, reminder, phone call, purchase, photo/inspection requirement, schedule adjustment, SOP update, or check-in mentioned anywhere in the conversation—even small or passing commitments. If someone says "I'll look into X", "we need to check Y", "make sure Z happens", or "let's follow up on W", create a dedicated action item for it.
+
+Return a JSON object with:
+1. "suggested_title": A concise, clear meeting title (keep the hint if provided and accurate, otherwise generate one reflecting the main topics).
+2. "summary": A thorough, well-structured, multi-point chronological summary covering ALL topics discussed across the entire meeting (beginning, middle, and end). Group by topic or chronological flow using clear bullet points ("• ") with specific names, properties, numbers, and decisions, separated by blank lines for easy scanning. Aim for 6–15 detailed bullets depending on meeting length.
+3. "action_items": An exhaustive array of every actionable follow-up task, purchase, check-in, or appointment mentioned anywhere in the meeting. For each item:
+   - "title": Clear, specific, action-oriented task title.
+   - "description": Detailed context, quantities, property/unit names, and specific instructions mentioned in the meeting so the assignee has full context without re-listening.
    - "suggested_assignee": Exact name from Known Team Members if mentioned or clearly implied, otherwise "" (empty string).
    - "suggested_company": Exact name from Known Companies if mentioned or clearly implied, otherwise "" (empty string).
-   - "priority": "High" if urgent/time-sensitive, otherwise "Standard".
-   - "suggested_date": YYYY-MM-DD deadline or appointment date if mentioned (relative to ${todayDate}), otherwise "${todayDate}".
+   - "priority": "High" if urgent, deadline-driven, or flagged as important, otherwise "Standard".
+   - "suggested_date": YYYY-MM-DD deadline or target date if mentioned (relative to ${todayDate}), otherwise "${todayDate}".
    - "suggested_time": If a specific start time or appointment time is mentioned (e.g., "1:00 PM", "9:30 AM"), return it in 24-hour "HH:MM" format (e.g., "13:00", "09:30"). Otherwise return "" (empty string).
-4. "transcript": A clean, accurate verbatim transcript of the entire meeting. CRITICAL FORMATTING RULE: Put the full speaker name followed by a colon on the SAME line as the start of their speech, and separate each speaker turn with a blank line (\\n\\n), like:
+4. "transcript": ${
+      reanalyzeTranscript
+        ? 'Return the clean, speaker-formatted transcript provided below without omitting any lines.'
+        : `A clean, accurate verbatim transcript of the entire meeting from start to finish. CRITICAL FORMATTING RULE: Put the full speaker name followed by a colon on the SAME line as the start of their speech, and separate each speaker turn with a blank line (\\n\\n), like:
 Adrian R.: [what they said]
 
 Alex M.: [what they said]
 
-Never put the speaker's name on a separate line from their dialogue. Use Known Team Members' names when identifiable, otherwise "Speaker 1:", "Speaker 2:", etc.`;
+Never put the speaker's name on a separate line from their dialogue. Use Known Team Members' names when identifiable, otherwise "Speaker 1:", "Speaker 2:", etc.`
+    }`;
 
-    const configuredModels = await getConfiguredModels(supabase);
     let geminiData = null;
+    let modelUsed = '';
     let lastError = '';
 
-    for (const currentKey of apiKeys) {
+    for (const plan of keyPlans) {
+      const currentKey = plan.key;
       activeKeyUsed = currentKey;
       uploadedGeminiFile = null;
-      let audioPart;
+      let contentPart;
       let sawNotFound = false;
 
-      if (rawBuffer.byteLength > 19 * 1024 * 1024) {
+      if (reanalyzeTranscript) {
+        contentPart = {
+          text: `FULL MEETING TRANSCRIPT TO ANALYZE:\n\n${existingTranscript}`
+        };
+      } else if (rawBuffer.byteLength > 19 * 1024 * 1024) {
         uploadedGeminiFile = await uploadToGeminiFilesApi(
           rawBuffer,
           cleanMime,
           meetingTitle || `meeting-${Date.now()}`,
           currentKey
         );
-        audioPart = {
+        contentPart = {
           fileData: {
             mimeType: uploadedGeminiFile.mimeType || cleanMime,
             fileUri: uploadedGeminiFile.uri
           }
         };
       } else {
-        audioPart = {
+        contentPart = {
           inlineData: {
             mimeType: cleanMime,
             data: rawBuffer.toString('base64')
@@ -311,7 +337,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
         contents: [
           {
             role: 'user',
-            parts: [{ text: promptText }, audioPart]
+            parts: [{ text: promptText }, contentPart]
           }
         ],
         generationConfig: {
@@ -353,7 +379,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
         }
       };
 
-      for (const model of configuredModels) {
+      for (const model of plan.models) {
         try {
           const apiRes = await fetch(
             `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
@@ -367,6 +393,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
           const json = await apiRes.json();
           if (apiRes.ok) {
             geminiData = json;
+            modelUsed = `${model} (${plan.tierLabel})`;
             break;
           }
           if (apiRes.status === 404) sawNotFound = true;
@@ -377,9 +404,9 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
       }
 
       if (!geminiData && sawNotFound) {
-        const discovered = await discoverFlashModels(currentKey);
+        const discovered = await discoverAvailableModels(currentKey, true);
         for (const model of discovered) {
-          if (configuredModels.includes(model)) continue;
+          if (plan.models.includes(model)) continue;
           try {
             const apiRes = await fetch(
               `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
@@ -393,6 +420,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
             const json = await apiRes.json();
             if (apiRes.ok) {
               geminiData = json;
+              modelUsed = `${model} (${plan.tierLabel})`;
               break;
             }
           } catch {
@@ -401,7 +429,6 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
         }
       }
 
-      // Clean up temporary Files API upload on this key before switching keys or finishing
       if (uploadedGeminiFile?.name) {
         fetch(`https://generativelanguage.googleapis.com/v1beta/${uploadedGeminiFile.name}?key=${currentKey}`, {
           method: 'DELETE'
@@ -421,7 +448,10 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
 
     const finalTitle = meetingTitle.trim() || parsed.suggested_title || 'Meeting Notes';
     const finalSummary = parsed.summary || '';
-    const finalTranscript = formatSpeakerTurns(parsed.transcript || '');
+    const finalTranscript = reanalyzeTranscript
+      ? formatSpeakerTurns(existingTranscript)
+      : formatSpeakerTurns(parsed.transcript || '');
+
     const formattedActions = (Array.isArray(parsed.action_items) ? parsed.action_items : []).map((a, idx) => ({
       id: `act-${Date.now()}-${idx}`,
       title: a.title || '',
@@ -433,7 +463,8 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
       suggested_time: /^\d{2}:\d{2}$/.test(String(a.suggested_time || '').trim())
         ? String(a.suggested_time).trim()
         : '',
-      created: false
+      created: false,
+      model_used: modelUsed
     }));
 
     if (supabase && meetingId) {
@@ -453,7 +484,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
 
     succeeded = true;
 
-    if (createdBy) {
+    if (createdBy && !reanalyzeTranscript) {
       await notifyMeetingReady(supabase, createdBy, finalTitle, formattedActions.length, false);
     }
 
@@ -462,12 +493,13 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
       suggestedTitle: finalTitle,
       summary: finalSummary,
       actionItems: formattedActions,
-      transcript: finalTranscript
+      transcript: finalTranscript,
+      modelUsed
     });
   } catch (err) {
     console.error('Meeting Notes API Error:', err);
 
-    if (supabase && meetingId) {
+    if (supabase && meetingId && !reanalyzeTranscript) {
       await supabase
         .from('meeting_notes')
         .update({
@@ -478,7 +510,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
         .catch(() => {});
     }
 
-    if (createdBy) {
+    if (createdBy && !reanalyzeTranscript) {
       await notifyMeetingReady(
         supabase,
         createdBy,

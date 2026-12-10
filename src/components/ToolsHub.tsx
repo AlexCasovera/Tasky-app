@@ -41,6 +41,32 @@ function parseTranscriptTurns(rawText) {
     });
 }
 
+function triggerRecordingInterruptedAlert(capturedSeconds) {
+  const durationLabel = formatSeconds(capturedSeconds);
+  const title = '⚠️ Meeting Recording Stopped';
+  const body = `Your screen locked or Tasky moved to the background at ${durationLabel}. Audio captured up to that point was saved automatically.`;
+
+  try {
+    if ('Notification' in window && Notification.permission === 'granted') {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.ready
+          .then(reg => {
+            if (reg?.showNotification) {
+              reg.showNotification(title, { body, tag: 'tasky-recording-stopped' });
+            } else {
+              new Notification(title, { body });
+            }
+          })
+          .catch(() => new Notification(title, { body }));
+      } else {
+        new Notification(title, { body });
+      }
+    }
+  } catch {
+    // Ignore notification errors on unsupported browsers
+  }
+}
+
 export default function ToolsHub({
   userRole,
   currentProfile,
@@ -76,8 +102,10 @@ export default function ToolsHub({
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [lockStopNotice, setLockStopNotice] = useState('');
   const [isUploadingAudio, setIsUploadingAudio] = useState(false);
   const [isDraggingAudio, setIsDraggingAudio] = useState(false);
+  const [isReanalyzingId, setIsReanalyzingId] = useState(null);
   const [activeJobIds, setActiveJobIds] = useState({});
   const [nowTick, setNowTick] = useState(Date.now());
 
@@ -93,6 +121,11 @@ export default function ToolsHub({
   const timerRef = useRef(null);
   const audioInputRef = useRef(null);
   const durationSnapshotRef = useRef(0);
+  const captureModeRef = useRef('mic');
+
+  useEffect(() => {
+    captureModeRef.current = captureMode;
+  }, [captureMode]);
 
   const isMeetingOwner = (row) => {
     if (!row) return false;
@@ -159,7 +192,6 @@ export default function ToolsHub({
                   : [payload.new, ...prev]
               );
             } else {
-              // If user was unshared, remove immediately
               setMeetings(prev => prev.filter(m => m.id !== payload.new.id));
             }
           } else if (payload.eventType === 'INSERT' && payload.new && canAccessMeeting(payload.new)) {
@@ -239,13 +271,14 @@ export default function ToolsHub({
         company: item.company || item.suggested_company || defaultComp,
         priority: item.priority === 'High' ? 'High' : 'Standard',
         date: item.date || item.suggested_date || todayStr,
-        time: item.time || item.suggested_time || ''
+        time: item.time || item.suggested_time || '',
+        model_used: item.model_used || ''
       }))
     );
     setDetailTab('summary');
     setTranscriptSearch('');
     setShareTargetId('');
-  }, [selectedMeeting?.id, selectedMeeting?.status]);
+  }, [selectedMeeting?.id, selectedMeeting?.status, selectedMeeting?.summary]);
 
   const handleShareMeeting = async () => {
     if (!selectedMeeting || !selectedIsOwner || !shareTargetId) return;
@@ -338,6 +371,30 @@ export default function ToolsHub({
     }
   };
 
+  // Instant iPhone/mobile lock-screen auto-stop & alert so the timer never falsely keeps running
+  useEffect(() => {
+    if (!isRecording) return;
+
+    const handleVisibilityInterrupt = () => {
+      if (document.visibilityState === 'hidden' && captureModeRef.current === 'mic') {
+        const rec = mediaRecorderRef.current;
+        if (rec && rec.state !== 'inactive') {
+          const stoppedAt = durationSnapshotRef.current;
+          setLockStopNotice(
+            `⚠️ Recording automatically stopped & saved at ${formatSeconds(stoppedAt)} because your screen locked or Tasky moved to the background.`
+          );
+          triggerRecordingInterruptedAlert(stoppedAt);
+          setIsRecording(false);
+          setIsPaused(false);
+          rec.stop();
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityInterrupt);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityInterrupt);
+  }, [isRecording]);
+
   useEffect(() => {
     return () => cleanupMediaResources();
   }, []);
@@ -346,6 +403,8 @@ export default function ToolsHub({
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       return alert('Microphone recording is not supported in this browser. You can still upload an audio file below.');
     }
+
+    setLockStopNotice('');
 
     try {
       let recordStream;
@@ -393,6 +452,24 @@ export default function ToolsHub({
       } else {
         const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         activeStreams.push(micStream);
+
+        const micTrack = micStream.getAudioTracks()[0];
+        if (micTrack) {
+          micTrack.onended = () => {
+            const rec = mediaRecorderRef.current;
+            if (rec && rec.state !== 'inactive') {
+              const stoppedAt = durationSnapshotRef.current;
+              setLockStopNotice(
+                `⚠️ Microphone stream ended at ${formatSeconds(stoppedAt)} (screen lock, phone call, or Bluetooth switch). Captured audio was saved automatically.`
+              );
+              triggerRecordingInterruptedAlert(stoppedAt);
+              setIsRecording(false);
+              setIsPaused(false);
+              rec.stop();
+            }
+          };
+        }
+
         recordStream = micStream;
       }
 
@@ -683,6 +760,85 @@ export default function ToolsHub({
     });
   };
 
+  const handleReanalyzeTranscript = async (mtg) => {
+    if (!mtg?.transcript || !mtg.transcript.trim()) {
+      return alert('No transcript is available on this meeting to re-analyze.');
+    }
+
+    const existingModel = Array.isArray(mtg.action_items)
+      ? mtg.action_items.find(a => a?.model_used)?.model_used || ''
+      : '';
+
+    const isAlreadyTopTier =
+      existingModel.includes('gemini-4-hydrogen') || existingModel.includes('gemini-4-carbon');
+
+    if (isAlreadyTopTier) {
+      const proceed = window.confirm(
+        `This meeting was already processed using your top-tier model (${existingModel}).\n\nDo you still want to re-run the analysis?`
+      );
+      if (!proceed) return;
+    }
+
+    setIsReanalyzingId(mtg.id);
+    try {
+      const payload = {
+        meetingId: mtg.id,
+        createdBy: mtg.created_by || currentUserName,
+        reanalyzeTranscript: true,
+        existingTranscript: mtg.transcript,
+        meetingTitle: mtg.title,
+        teamMembers: teamMembers.map(m => m.name),
+        companies: masterCompanyList,
+        todayDate: formatDateKey(new Date())
+      };
+
+      let res;
+      try {
+        res = await fetch(`${API_BASE_URL}/api/meeting-notes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (res.status === 404) throw new Error('Primary endpoint 404');
+      } catch {
+        res = await fetch('/api/meeting-notes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      }
+
+      const rawText = await res.text();
+      let data;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(`Server returned HTTP ${res.status}`);
+      }
+
+      if (!res.ok) throw new Error(data.error || 'Transcript re-analysis failed.');
+
+      const updatedFields = {
+        summary: data.summary || '',
+        action_items: data.actionItems || [],
+        transcript: data.transcript || mtg.transcript
+      };
+
+      await supabase
+        .from('meeting_notes')
+        .update(updatedFields)
+        .eq('id', mtg.id);
+
+      setMeetings(prev =>
+        prev.map(m => (m.id === mtg.id ? { ...m, ...updatedFields } : m))
+      );
+    } catch (err) {
+      alert(`Re-analysis error: ${err.message}`);
+    } finally {
+      setIsReanalyzingId(null);
+    }
+  };
+
   const handleUpdateEditableItem = (id, field, value) => {
     setEditableItems(prev => prev.map(item => (item.id === id ? { ...item, [field]: value } : item)));
   };
@@ -700,7 +856,8 @@ export default function ToolsHub({
         company: masterCompanyList[0] || '',
         priority: 'Standard',
         date: formatDateKey(new Date()),
-        time: ''
+        time: '',
+        model_used: ''
       }
     ]);
   };
@@ -811,7 +968,8 @@ export default function ToolsHub({
         priority: item.priority,
         suggested_date: item.date,
         suggested_time: item.time || '',
-        created: item.created
+        created: item.created,
+        model_used: item.model_used || ''
       }));
 
       if (selectedIsOwner) {
@@ -848,6 +1006,12 @@ export default function ToolsHub({
   };
 
   const selectedCount = editableItems.filter(i => i.selected && !i.created && i.title.trim()).length;
+
+  const selectedMeetingModel = selectedMeeting
+    ? (Array.isArray(selectedMeeting.action_items)
+        ? selectedMeeting.action_items.find(a => a?.model_used)?.model_used || ''
+        : '')
+    : '';
 
   const parsedTranscriptTurns = selectedMeeting
     ? parseTranscriptTurns(selectedMeeting.transcript || '')
@@ -925,6 +1089,19 @@ export default function ToolsHub({
                   </span>
                 )}
               </div>
+
+              {lockStopNotice && (
+                <div className="bg-amber-50 border border-amber-400 text-amber-950 rounded-lg p-2.5 text-[11px] font-semibold flex items-start justify-between gap-2">
+                  <span>{lockStopNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setLockStopNotice('')}
+                    className="text-amber-800 hover:text-black font-bold shrink-0"
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
 
               <input
                 type="text"
@@ -1007,29 +1184,33 @@ export default function ToolsHub({
                     <input
                       ref={audioInputRef}
                       type="file"
-                      accept="audio/*,.m4a,.mp3,.wav,.webm,.ogg"
+                      accept="audio/*,.m4a,.mp3,.mp4,.aac,.wav,.webm,.ogg"
                       className="hidden"
                       onChange={(e) => {
                         if (e.target.files?.[0]) uploadAndQueueBackgroundAnalysis(e.target.files[0], 0);
                       }}
                     />
                     <span className="text-xs font-bold text-gray-700 block">
-                      📁 Or drop / upload a recording
+                      📁 Or upload / drop a Voice Memo
                     </span>
                     <span className="text-[10px] text-gray-500">
-                      Supports 1hr+ Voice Memos (.m4a), .mp3, .wav, .webm
+                      Record with screen off in Apple Voice Memos (.m4a), .mp3, .wav, .webm
                     </span>
                   </div>
                 </div>
               ) : (
                 <div className="flex flex-col gap-2">
-                  <p className="text-[11px] text-gray-500 bg-amber-50 border border-amber-200 rounded p-2">
-                    {isPaused
-                      ? '⏸️ Recording paused. Tap Resume to continue or Stop & Summarize.'
-                      : captureMode === 'meet'
-                      ? '🔴 Capturing Google Meet tab audio + your mic...'
-                      : '🔴 Listening... Screen Wake Lock is active so your device stays awake.'}
-                  </p>
+                  <div className="text-[11px] text-amber-950 bg-amber-50 border border-amber-300 rounded p-2.5 leading-snug">
+                    {isPaused ? (
+                      <span>⏸️ Recording paused. Tap Resume to continue or Stop & Summarize.</span>
+                    ) : captureMode === 'meet' ? (
+                      <span>🔴 Capturing Google Meet tab audio + your mic...</span>
+                    ) : (
+                      <span>
+                        📱 <strong>Keep screen awake:</strong> Screen Wake Lock is active, but pressing the iPhone lock button or switching apps will immediately stop & save recording.
+                      </span>
+                    )}
+                  </div>
                   <div className="flex gap-2">
                     <button
                       type="button"
@@ -1271,28 +1452,45 @@ export default function ToolsHub({
                           ? ` on ${new Date(selectedMeeting.created_at).toLocaleString([], { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })}`
                           : ''}
                         {selectedMeeting.duration_seconds > 0 ? ` • Duration: ${formatSeconds(selectedMeeting.duration_seconds)}` : ''}
+                        <span className="text-gray-400">
+                          {selectedMeetingModel ? ` • AI: ${selectedMeetingModel}` : ' • AI: Legacy (pre-2.0)'}
+                        </span>
                       </span>
                     </div>
 
-                    <div className="flex bg-gray-100 p-1 rounded-lg border border-gray-200 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setDetailTab('summary')}
-                        className={`px-3 py-1.5 text-xs font-bold rounded transition ${
-                          detailTab === 'summary' ? 'bg-white text-gray-900 shadow-2xs' : 'text-gray-600 hover:text-gray-900'
-                        }`}
-                      >
-                        📋 Summary & Tasks ({editableItems.length})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDetailTab('transcript')}
-                        className={`px-3 py-1.5 text-xs font-bold rounded transition ${
-                          detailTab === 'transcript' ? 'bg-white text-gray-900 shadow-2xs' : 'text-gray-600 hover:text-gray-900'
-                        }`}
-                      >
-                        📝 Raw Transcript
-                      </button>
+                    <div className="flex items-center gap-2 flex-wrap shrink-0">
+                      {selectedIsOwner && selectedMeeting.transcript && (
+                        <button
+                          type="button"
+                          disabled={isReanalyzingId === selectedMeeting.id}
+                          onClick={() => handleReanalyzeTranscript(selectedMeeting)}
+                          title="Re-run summary & action item extraction from the saved transcript using your highest-tier model"
+                          className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-950 transition disabled:opacity-50"
+                        >
+                          {isReanalyzingId === selectedMeeting.id ? '⏳ Re-Analyzing...' : '🔄 Re-Analyze'}
+                        </button>
+                      )}
+
+                      <div className="flex bg-gray-100 p-1 rounded-lg border border-gray-200">
+                        <button
+                          type="button"
+                          onClick={() => setDetailTab('summary')}
+                          className={`px-3 py-1.5 text-xs font-bold rounded transition ${
+                            detailTab === 'summary' ? 'bg-white text-gray-900 shadow-2xs' : 'text-gray-600 hover:text-gray-900'
+                          }`}
+                        >
+                          📋 Summary & Tasks ({editableItems.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDetailTab('transcript')}
+                          className={`px-3 py-1.5 text-xs font-bold rounded transition ${
+                            detailTab === 'transcript' ? 'bg-white text-gray-900 shadow-2xs' : 'text-gray-600 hover:text-gray-900'
+                          }`}
+                        >
+                          📝 Raw Transcript
+                        </button>
+                      </div>
                     </div>
                   </div>
 

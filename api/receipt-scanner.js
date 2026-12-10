@@ -3,29 +3,19 @@ import { createClient } from '@supabase/supabase-js';
 
 export const maxDuration = 60;
 
-const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+// Lowest/fastest free models first -> stronger free -> paid fallback last
+const FREE_LIGHT_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen'
+];
 
-async function getConfiguredModels(supabase) {
-  if (!supabase) return DEFAULT_MODELS;
-  try {
-    const { data } = await supabase
-      .from('app_config')
-      .select('value')
-      .eq('key', 'gemini_models')
-      .single();
-
-    if (data?.value) {
-      const parsed = data.value
-        .split(',')
-        .map(m => m.trim())
-        .filter(Boolean);
-      if (parsed.length > 0) return parsed;
-    }
-  } catch {
-    // Fall back to defaults
-  }
-  return DEFAULT_MODELS;
-}
+const PAID_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-4-carbon'
+];
 
 async function discoverFlashModels(apiKey) {
   try {
@@ -37,9 +27,11 @@ async function discoverFlashModels(apiKey) {
         m =>
           Array.isArray(m.supportedGenerationMethods) &&
           m.supportedGenerationMethods.includes('generateContent') &&
-          m.name?.includes('flash') &&
+          (m.name?.includes('flash') || m.name?.includes('hydrogen')) &&
           !m.name.includes('embedding') &&
-          !m.name.includes('tts')
+          !m.name.includes('tts') &&
+          !m.name.includes('image') &&
+          !m.name.includes('live')
       )
       .map(m => m.name.replace(/^models\//, ''))
       .slice(0, 3);
@@ -98,8 +90,13 @@ export default async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  // Try Free Tier key first across all models, then fall back to Paid Tier 1 key
-  const apiKeys = [process.env.GEMINI_FREE_API_KEY, process.env.GEMINI_API_KEY].filter(Boolean);
+  const freeKey = process.env.GEMINI_FREE_API_KEY;
+  const paidKey = process.env.GEMINI_API_KEY;
+
+  const keyPlans = [];
+  if (freeKey) keyPlans.push({ key: freeKey, models: FREE_LIGHT_MODELS });
+  if (paidKey && paidKey !== freeKey) keyPlans.push({ key: paidKey, models: PAID_FALLBACK_MODELS });
+
   const slackToken = process.env.SLACK_BOT_TOKEN;
   const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
   const supabaseKey =
@@ -125,7 +122,6 @@ export default async function handler(req, res) {
   }
 
   try {
-    // 1. Download compressed image once
     const imgRes = await fetch(imageUrl);
     if (!imgRes.ok) throw new Error(`Could not fetch receipt image (${imgRes.status}).`);
     const mimeType = (imgRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
@@ -135,9 +131,8 @@ export default async function handler(req, res) {
     let finalVendor = String(manualVendor || '').trim();
     let finalNote = String(manualNote || '').trim();
 
-    // 2. Run Gemini OCR only if Total or Store wasn't manually provided
     if (!finalTotal || !finalVendor) {
-      if (apiKeys.length === 0) {
+      if (keyPlans.length === 0) {
         throw new Error('GEMINI_FREE_API_KEY or GEMINI_API_KEY is not configured on the server.');
       }
 
@@ -176,13 +171,14 @@ export default async function handler(req, res) {
         }
       };
 
-      const configuredModels = await getConfiguredModels(supabase);
       let geminiData = null;
       let lastErr = '';
-      let sawNotFound = false;
 
-      for (const currentKey of apiKeys) {
-        for (const model of configuredModels) {
+      for (const plan of keyPlans) {
+        const currentKey = plan.key;
+        let sawNotFound = false;
+
+        for (const model of plan.models) {
           try {
             const apiRes = await fetch(
               `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
@@ -204,11 +200,10 @@ export default async function handler(req, res) {
           }
         }
 
-        // Self-healing fallback: if configured models were retired (404), auto-discover active Flash models
         if (!geminiData && sawNotFound) {
           const discovered = await discoverFlashModels(currentKey);
           for (const model of discovered) {
-            if (configuredModels.includes(model)) continue;
+            if (plan.models.includes(model)) continue;
             try {
               const apiRes = await fetch(
                 `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
@@ -242,12 +237,10 @@ export default async function handler(req, res) {
       if (!finalNote) finalNote = String(parsed.item_note || '').trim();
     }
 
-    // 3. Build formatted Slack caption with Employee Name included
     const parts = [`$${finalTotal}`, finalVendor];
     if (finalNote) parts.push(finalNote);
     const caption = `${uploadedBy}: ${parts.join(' - ')}`;
 
-    // 4. Upload native file + caption to Slack
     if (!slackToken) throw new Error('SLACK_BOT_TOKEN is not configured on the server.');
 
     const initParams = new URLSearchParams({
@@ -302,7 +295,6 @@ export default async function handler(req, res) {
       );
     }
 
-    // 5. Save receipt record to Supabase
     const newRecord = {
       id: `rcpt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       company,

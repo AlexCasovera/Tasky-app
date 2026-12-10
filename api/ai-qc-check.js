@@ -1,29 +1,19 @@
 // api/ai-qc-check.js
 import { createClient } from '@supabase/supabase-js';
 
-const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+// Lowest/fastest free models first -> stronger free -> paid fallback last
+const FREE_LIGHT_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen'
+];
 
-async function getConfiguredModels(supabase) {
-  if (!supabase) return DEFAULT_MODELS;
-  try {
-    const { data } = await supabase
-      .from('app_config')
-      .select('value')
-      .eq('key', 'gemini_models')
-      .single();
-
-    if (data?.value) {
-      const parsed = data.value
-        .split(',')
-        .map(m => m.trim())
-        .filter(Boolean);
-      if (parsed.length > 0) return parsed;
-    }
-  } catch {
-    // Fall back to defaults
-  }
-  return DEFAULT_MODELS;
-}
+const PAID_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-4-carbon'
+];
 
 async function discoverFlashModels(apiKey) {
   try {
@@ -35,9 +25,11 @@ async function discoverFlashModels(apiKey) {
         m =>
           Array.isArray(m.supportedGenerationMethods) &&
           m.supportedGenerationMethods.includes('generateContent') &&
-          m.name?.includes('flash') &&
+          (m.name?.includes('flash') || m.name?.includes('hydrogen')) &&
           !m.name.includes('embedding') &&
-          !m.name.includes('tts')
+          !m.name.includes('tts') &&
+          !m.name.includes('image') &&
+          !m.name.includes('live')
       )
       .map(m => m.name.replace(/^models\//, ''))
       .slice(0, 3);
@@ -124,8 +116,14 @@ export default async function handler(req, res) {
       return res.status(200).json({ success: true, passed: true, feedback: 'No active AI QC rules found.' });
     }
 
-    const apiKeys = [process.env.GEMINI_FREE_API_KEY, process.env.GEMINI_API_KEY].filter(Boolean);
-    if (apiKeys.length === 0) {
+    const freeKey = process.env.GEMINI_FREE_API_KEY;
+    const paidKey = process.env.GEMINI_API_KEY;
+
+    const keyPlans = [];
+    if (freeKey) keyPlans.push({ key: freeKey, models: FREE_LIGHT_MODELS });
+    if (paidKey && paidKey !== freeKey) keyPlans.push({ key: paidKey, models: PAID_FALLBACK_MODELS });
+
+    if (keyPlans.length === 0) {
       return res.status(500).json({ error: 'GEMINI_FREE_API_KEY or GEMINI_API_KEY is not set in Vercel environment variables.' });
     }
 
@@ -183,14 +181,15 @@ UNIVERSAL INSPECTION PROTOCOL:
       }
     };
 
-    const configuredModels = await getConfiguredModels(supabase);
     let geminiData = null;
     let lastErrorMsg = '';
     let lastStatus = 500;
-    let sawNotFound = false;
 
-    for (const currentKey of apiKeys) {
-      for (const model of configuredModels) {
+    for (const plan of keyPlans) {
+      const currentKey = plan.key;
+      let sawNotFound = false;
+
+      for (const model of plan.models) {
         try {
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 12000);
@@ -222,7 +221,7 @@ UNIVERSAL INSPECTION PROTOCOL:
       if (!geminiData && sawNotFound) {
         const discovered = await discoverFlashModels(currentKey);
         for (const model of discovered) {
-          if (configuredModels.includes(model)) continue;
+          if (plan.models.includes(model)) continue;
           try {
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), 12000);
