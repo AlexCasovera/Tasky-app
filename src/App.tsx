@@ -21,6 +21,7 @@ import {
   isTaskDueToday,
   isTaskActiveOnDay,
   isTaskCompletedOnDay,
+  shouldPulseNewTask,
   mapToDb,
   mapFromDb,
   timeToDecimal,
@@ -169,6 +170,7 @@ export default function App() {
           supplySheetAccess: Boolean(p.supply_sheet_access),
           supplySheetCompanies: p.supply_sheet_companies || [],
           allowInProgress: Boolean(p.allow_in_progress),
+          canCreateTasks: Boolean(p.can_create_tasks),
           meetingNotesAccess: Boolean(p.meeting_notes_access),
           receiptScannerAccess: Boolean(p.receipt_scanner_access)
         }));
@@ -197,6 +199,7 @@ export default function App() {
             supplySheetAccess: Boolean(myProfile.supply_sheet_access),
             supplySheetCompanies: myProfile.supply_sheet_companies || [],
             allowInProgress: Boolean(myProfile.allow_in_progress),
+            canCreateTasks: Boolean(myProfile.can_create_tasks),
             meetingNotesAccess: Boolean(myProfile.meeting_notes_access),
             receiptScannerAccess: Boolean(myProfile.receipt_scanner_access)
           });
@@ -438,6 +441,7 @@ export default function App() {
   const [propertyName, setPropertyName] = useState('');
   const [unitName, setUnitName] = useState('');
   const [requireAiQc, setRequireAiQc] = useState(false);
+  const [taskAttachments, setTaskAttachments] = useState([]);
 
   const [notifyOnComplete, setNotifyOnComplete] = useState(true); 
   const [notifyOnComment, setNotifyOnComment] = useState(true);   
@@ -511,6 +515,9 @@ export default function App() {
       inProgressDates: d.in_progress_dates || [],
       pausedDates: d.paused_dates || [],
       createdBy: d.created_by || '',
+      createdByRole: d.created_by_role || '',
+      seenBy: Array.isArray(d.seen_by) ? d.seen_by : [],
+      createdAt: d.created_at || null,
       deletedAt: d.deleted_at || null,
       deletedBy: d.deleted_by || null
     };
@@ -1213,6 +1220,7 @@ export default function App() {
     setPropertyName('');
     setUnitName('');
     setRequireAiQc(false);
+    setTaskAttachments([]);
   };
 
   const handleAddChecklistItem = () => {
@@ -1305,11 +1313,28 @@ export default function App() {
     if (!taskTitle.trim()) return alert('Please provide a task title.');
     if (!taskCompany) return alert('Please select a company for this task.');
 
+    const normalizedCreatorRole = String(userRole || '').toLowerCase().trim() || 'employee';
+    const isAdminUser = normalizedCreatorRole === 'admin';
+    const effectiveRecurrence = isAdminUser ? recurrenceType : 'once';
+    const effectiveLongTerm = isAdminUser ? isLongTerm : false;
+    const effectiveRequiresPhoto = isAdminUser ? requiresPhoto : false;
+    const effectiveRequiresComment = isAdminUser ? requiresComment : false;
+    const effectiveRequireAiQc = isAdminUser ? requireAiQc : false;
+    const effectiveNotifyOnComplete = isAdminUser ? notifyOnComplete : true;
+    const effectiveNotifyOnComment = isAdminUser ? notifyOnComment : true;
+    const effectiveNotifyOnDeadlineChange = isAdminUser ? notifyOnDeadlineChange : true;
+    const effectiveNotifyOnTaskCreated = isAdminUser ? notifyOnTaskCreated : true;
+
     const startDec = timeToDecimal(startTime);
     const endDec = timeToDecimal(endTime);
     const dur = Math.max(0.5, endDec - startDec);
     
     const validChecklist = checklist.filter(i => i.text.trim() !== '');
+    const attachmentNotes = (taskAttachments || []).map(
+      att => `📎 File Attached by ${currentUserName} [${getCurrentTimestamp()}] (${att.name}):\n${att.url}`
+    );
+    const initialSeenBy = currentUserName ? [currentUserName] : [];
+    const createdAtIso = new Date().toISOString();
 
     const newTask = {
       id: generateTaskId(),
@@ -1327,11 +1352,11 @@ export default function App() {
       priority: taskPriority,
       requireChecklist,
       checklist: validChecklist,
-      requiresPhoto,
-      requiresComment,
+      requiresPhoto: effectiveRequiresPhoto,
+      requiresComment: effectiveRequiresComment,
       allowAssigneeDeadlineChange,
-      recurrenceType,
-      activeDays: recurrenceType === 'fixed' ? activeDays : [],
+      recurrenceType: effectiveRecurrence,
+      activeDays: effectiveRecurrence === 'fixed' ? activeDays : [],
       cadenceDays: Number(cadenceDays),
       completedDates: [],
       exceptionDates: [],
@@ -1339,22 +1364,28 @@ export default function App() {
       inProgressDates: [],
       pausedDates: [],
       createdBy: currentUserName,
-      chainedSteps: chainedSteps.filter(s => s.title.trim() !== ''),
+      createdByRole: normalizedCreatorRole,
+      seenBy: initialSeenBy,
+      createdAt: createdAtIso,
+      chainedSteps: isAdminUser ? chainedSteps.filter(s => s.title.trim() !== '') : [],
       type: hasSpecificTime ? 'timed' : 'flexible',
       status: 'pending',
-      notifyOnComplete,
-      notifyOnComment,
-      notifyOnDeadlineChange,
-      notifyOnTaskCreated,
-      isLongTerm,
-      propertyName: requireAiQc ? propertyName : '',
-      unitName: requireAiQc ? unitName : '',
-      requireAiQc,
-      aiQcStatus: requireAiQc ? 'pending' : 'none',
+      notifyOnComplete: effectiveNotifyOnComplete,
+      notifyOnComment: effectiveNotifyOnComment,
+      notifyOnDeadlineChange: effectiveNotifyOnDeadlineChange,
+      notifyOnTaskCreated: effectiveNotifyOnTaskCreated,
+      isLongTerm: effectiveLongTerm,
+      propertyName: effectiveRequireAiQc ? propertyName : '',
+      unitName: effectiveRequireAiQc ? unitName : '',
+      requireAiQc: effectiveRequireAiQc,
+      aiQcStatus: effectiveRequireAiQc ? 'pending' : 'none',
       aiQcResults: {},
       deletedAt: null,
       deletedBy: null,
-      comments: [`📌 Task Generated by ${currentUserName} [${getCurrentTimestamp()}]`] 
+      comments: [
+        `📌 Task Generated by ${currentUserName} [${getCurrentTimestamp()}]`,
+        ...attachmentNotes
+      ] 
     };
 
     selectedAssignees.forEach(assigneeName => {
@@ -1369,6 +1400,19 @@ export default function App() {
         newTask.date
       );
     });
+
+    if (!isAdminUser && effectiveNotifyOnTaskCreated) {
+      dispatchNotification(
+        'role',
+        'admin',
+        'new_task',
+        `📋 Employee Task Created: "${taskTitle}" (${taskCompany}) by ${currentUserName}`,
+        '📋 New Task Created by Employee',
+        `${currentUserName} created "${taskTitle}" (${taskCompany})`,
+        newTask.id,
+        newTask.date
+      );
+    }
 
     setTasks([newTask, ...tasks]);
     resetForm();
@@ -1385,6 +1429,8 @@ export default function App() {
       in_progress_dates: [],
       paused_dates: [],
       created_by: currentUserName,
+      created_by_role: normalizedCreatorRole,
+      seen_by: initialSeenBy,
       deleted_at: null,
       deleted_by: null
     };
@@ -1397,7 +1443,18 @@ export default function App() {
   };
 
   const handleOpenModal = (task, instanceDateStr) => {
-    setSelectedTask(task);
+    let taskForModal = task;
+
+    if (currentUserName && !(task.seenBy || []).includes(currentUserName)) {
+      const nextSeenBy = [...new Set([...(task.seenBy || []), currentUserName])];
+      taskForModal = { ...task, seenBy: nextSeenBy };
+      setTasks(prev =>
+        prev.map(t => (String(t.id) === String(task.id) ? { ...t, seenBy: nextSeenBy } : t))
+      );
+      supabase.from('tasks').update({ seen_by: nextSeenBy }).eq('id', task.id).then(() => {});
+    }
+
+    setSelectedTask(taskForModal);
     setSelectedInstanceDate(instanceDateStr || formatDateKey(currentDate));
     setIsEditing(false);
     setExecutionComment('');
@@ -1678,6 +1735,9 @@ export default function App() {
       aiQcResults: mergedAiQcResults,
       comments: combinedComments,
       createdBy: currentUserName || primary.createdBy,
+      createdByRole: String(userRole || 'admin').toLowerCase().trim(),
+      seenBy: currentUserName ? [currentUserName] : [],
+      createdAt: new Date().toISOString(),
       deletedAt: null,
       deletedBy: null
     };
@@ -1862,6 +1922,9 @@ export default function App() {
     }
 
     const todayStrForCompletion = formatDateKey(new Date());
+    const normalizedActorRole = String(userRole || '').toLowerCase().trim() || 'employee';
+    const actorSeenBy = currentUserName ? [currentUserName] : [];
+    const nowIso = new Date().toISOString();
 
     const hasIncompleteChecklist = selectedTask.requireChecklist && selectedTask.checklist?.some(item => !(item.completedDates || []).includes(selectedInstanceDate));
     const exceptionNote = (hasIncompleteChecklist && checklistException.trim()) ? `\n⚠️ Checklist Exception: ${checklistException.trim()}` : '';
@@ -2032,6 +2095,9 @@ export default function App() {
           inProgressDates: [],
           pausedDates: [],
           createdBy: currentUserName,
+          createdByRole: 'admin',
+          seenBy: actorSeenBy,
+          createdAt: nowIso,
           chainedSteps: [],
           type: 'flexible',
           taskType: 'turnover',
@@ -2157,6 +2223,9 @@ export default function App() {
         inProgressDates: [],
         pausedDates: [],
         createdBy: currentUserName,
+        createdByRole: normalizedActorRole,
+        seenBy: actorSeenBy,
+        createdAt: nowIso,
         chainedSteps: [],
         type: 'flexible',
         status: 'pending',
@@ -2210,6 +2279,8 @@ export default function App() {
         rescheduledDates: {},
         inProgressDates: [],
         pausedDates: [],
+        seenBy: actorSeenBy,
+        createdAt: nowIso,
         status: 'pending',
         isOverdue: false,
         aiQcStatus: selectedTask.requireAiQc ? 'pending' : 'none',
@@ -2253,6 +2324,9 @@ export default function App() {
         inProgressDates: [],
         pausedDates: [],
         createdBy: currentUserName,
+        createdByRole: 'admin',
+        seenBy: actorSeenBy,
+        createdAt: nowIso,
         chainedSteps: selectedTask.chainedSteps.slice(1),
         type: 'timed',
         status: 'pending',
@@ -2522,9 +2596,15 @@ export default function App() {
       task.status !== 'completed' &&
       !isPaused &&
       (task.status === 'in_progress' || (task.inProgressDates || []).includes(checkDate));
+    const isPulsingNew = shouldPulseNewTask(task, currentUserName, userRole);
 
     return (
       <div className="flex items-center gap-1 flex-wrap">
+        {isPulsingNew && (
+          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500 text-white shadow-2xs uppercase">
+            ✨ New
+          </span>
+        )}
         {task.taskType === 'checkin' && (
           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-cyan-100 text-cyan-900 border border-cyan-300 uppercase">
             🛎️ Check-In Prep
@@ -2796,6 +2876,7 @@ export default function App() {
         {currentView !== 'inventory' && currentView !== 'tools' && (
           <DashboardTrays 
             userRole={userRole}
+            currentUserName={currentUserName}
             currentView={currentView}
             overdueTasks={overdueTasks}
             getMissedDate={getMissedDate}
@@ -2833,6 +2914,7 @@ export default function App() {
             isTaskCompletedOnDay={isTaskCompletedOnDay}
             backlogTasks={backlogTasks}
             userRole={userRole}
+            currentUserName={currentUserName}
             handleDragStart={handleDragStart}
             handleDragEnd={handleDragEnd}
             handleOpenModal={handleOpenModal}
@@ -2858,6 +2940,7 @@ export default function App() {
             daysOfWeek={daysOfWeek}
             handleDropSlot={handleDropSlot}
             userRole={userRole}
+            currentUserName={currentUserName}
             resizingTaskId={resizingTaskId}
             handleDragStart={handleDragStart}
             handleDragEnd={handleDragEnd}
@@ -2888,6 +2971,7 @@ export default function App() {
             handleDropSlot={handleDropSlot}
             getMemberConfig={getMemberConfig}
             userRole={userRole}
+            currentUserName={currentUserName}
             resizingTaskId={resizingTaskId}
             handleDragStart={handleDragStart}
             handleDragEnd={handleDragEnd}
@@ -2919,6 +3003,7 @@ export default function App() {
             handleDropSlot={handleDropSlot}
             getMemberConfig={getMemberConfig}
             userRole={userRole}
+            currentUserName={currentUserName}
             resizingTaskId={resizingTaskId}
             handleDragStart={handleDragStart}
             handleDragEnd={handleDragEnd}
@@ -2956,6 +3041,9 @@ export default function App() {
         {/* TASK BUILDER VIEW */}
         {currentView === 'create' && (
           <TaskBuilder 
+            userRole={userRole}
+            taskAttachments={taskAttachments}
+            setTaskAttachments={setTaskAttachments}
             setCurrentView={setCurrentView} previousView={previousView} taskTitle={taskTitle} 
             setTaskTitle={setTaskTitle} taskDesc={taskDesc} setTaskDesc={setTaskDesc} 
             taskCompany={taskCompany} setTaskCompany={setTaskCompany} masterCompanyList={masterCompanyList} 

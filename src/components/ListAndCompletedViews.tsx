@@ -1,6 +1,7 @@
 // @ts-nocheck
 import React from 'react';
 import ListView from './ListView';
+import { shouldPulseNewTask } from '../utils';
 
 export default function ListAndCompletedViews({
   currentView,
@@ -19,6 +20,7 @@ export default function ListAndCompletedViews({
   isTaskCompletedOnDay,
   backlogTasks,
   userRole,
+  currentUserName,
   handleDragStart,
   handleDragEnd,
   handleOpenModal,
@@ -114,6 +116,7 @@ export default function ListAndCompletedViews({
                         compBacklog={compBacklog}
                         compWeekTasks={compWeekTasks}
                         userRole={userRole}
+                        currentUserName={currentUserName}
                         handleDragStart={handleDragStart}
                         handleDragEnd={handleDragEnd}
                         handleOpenModal={handleOpenModal}
@@ -174,6 +177,7 @@ export default function ListAndCompletedViews({
                     const style = getPriorityStyle(task.priority);
                     const isPastDue = isTaskPastDue(task);
                     const isDueToday = !isPastDue && isTaskDueToday(task, formatDateKey(currentDate));
+                    const isPulsingNew = shouldPulseNewTask(task, currentUserName, userRole);
 
                     let borderClass = style.border;
                     let bgClass = "bg-white";
@@ -185,11 +189,15 @@ export default function ListAndCompletedViews({
                       bgClass = "bg-amber-50/20";
                     }
 
+                    const pulseClass = isPulsingNew
+                      ? "animate-new-task-pulse ring-2 ring-emerald-500 bg-emerald-50/40"
+                      : "";
+
                     return (
                       <div 
                         key={task.id}
                         onClick={() => handleOpenModal(task, formatDateKey(currentDate))}
-                        className={`${bgClass} p-3 sm:p-4 rounded border-l-4 ${borderClass} shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center cursor-pointer hover:bg-gray-50 transition gap-3 sm:gap-0`}>
+                        className={`${bgClass} ${pulseClass} p-3 sm:p-4 rounded border-l-4 ${borderClass} shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center cursor-pointer hover:bg-gray-50 transition gap-3 sm:gap-0`}>
                         <div className="w-full sm:w-2/3 flex flex-col sm:flex-row items-start sm:items-center gap-2 sm:gap-4">
                           <span className="font-mono text-[10px] sm:text-sm font-bold text-gray-700 bg-gray-100 px-2 py-1 rounded border border-gray-200 shrink-0 self-start sm:self-auto">{task.timeLabel}</span>
                           <div className="min-w-0 w-full">

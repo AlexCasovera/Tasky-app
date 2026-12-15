@@ -1,6 +1,6 @@
 // @ts-nocheck
 import React from 'react';
-import { getCompanyBadgeStyle } from '../utils';
+import { getCompanyBadgeStyle, shouldPulseNewTask } from '../utils';
 
 export default function WeekView({
   daysOfWeek,
@@ -12,6 +12,7 @@ export default function WeekView({
   handleDropSlot,
   getMemberConfig,
   userRole,
+  currentUserName,
   resizingTaskId,
   handleDragStart,
   handleDragEnd,
@@ -72,6 +73,7 @@ export default function WeekView({
                 >
                   {allDayTasks.map(task => {
                     const member = getMemberConfig(task.assignees && task.assignees[0]);
+                    const isPulsingNew = shouldPulseNewTask(task, currentUserName, userRole);
                     return (
                       <div
                         key={`${task.id}-${dateStr}`}
@@ -80,9 +82,12 @@ export default function WeekView({
                         onDragEnd={handleDragEnd}
                         onClick={() => handleOpenModal(task, dateStr)}
                         style={{ backgroundColor: member.color }}
-                        className={`text-white text-[9px] font-semibold px-1.5 py-1 rounded shadow-sm flex flex-col gap-0.5 ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''}`}
+                        className={`text-white text-[9px] font-semibold px-1.5 py-1 rounded shadow-sm flex flex-col gap-0.5 ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition ${isPulsingNew ? 'animate-new-task-pulse ring-2 ring-emerald-400' : isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''}`}
                       >
-                        <span className="truncate font-bold">{task.title}</span>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate font-bold">{task.title}</span>
+                          {isPulsingNew && <span className="bg-emerald-500 text-white text-[7px] font-bold px-1 rounded shrink-0">NEW</span>}
+                        </div>
                         {(task.company || task.templateName) && (
                           <div className="flex items-center gap-1 flex-wrap">
                             {task.company && (
@@ -166,6 +171,7 @@ export default function WeekView({
                     const layout = layouts[task.id] || { left: '0%', width: '100%', startPx: 0, heightPx: 80, isFlex: false };
                     const member = getMemberConfig(task.assignees && task.assignees[0]);
                     const isFlex = layout.isFlex;
+                    const isPulsingNew = shouldPulseNewTask(task, currentUserName, userRole);
 
                     return (
                       <div
@@ -181,7 +187,7 @@ export default function WeekView({
                           width: layout.width, 
                           backgroundColor: member.color 
                         }}
-                        className={`absolute text-white rounded p-1.5 shadow ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:opacity-90 transition z-10 flex flex-col justify-between overflow-hidden ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''} ${isFlex ? 'opacity-95' : ''}`}>
+                        className={`absolute text-white rounded p-1.5 shadow ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:opacity-90 transition z-10 flex flex-col justify-between overflow-hidden ${isPulsingNew ? 'animate-new-task-pulse ring-2 ring-emerald-400' : isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''} ${isFlex ? 'opacity-95' : ''}`}>
                         
                         {!isFlex && userRole === 'admin' && (
                           <div 
@@ -193,7 +199,9 @@ export default function WeekView({
                         <div className="flex flex-col gap-0.5 min-w-0">
                           <div className="flex justify-between items-center text-[10px] font-bold leading-tight">
                             <span className="truncate">{task.title}</span>
-                            {isTaskPastDue(task) ? (
+                            {isPulsingNew ? (
+                              <span className="bg-emerald-500 px-1 rounded text-[7px] shrink-0">NEW</span>
+                            ) : isTaskPastDue(task) ? (
                               <span className="bg-red-600 px-0.5 rounded text-[8px] shrink-0">!</span>
                             ) : (
                               isFlex && <span className="bg-black/30 px-0.5 rounded text-[7px] shrink-0">ALL-DAY</span>

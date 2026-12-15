@@ -2,3 +2,16 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@keyframes tasky-green-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.9), 0 0 12px rgba(16, 185, 129, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.45), 0 0 22px rgba(16, 185, 129, 0.85);
+  }
+}
+
+.animate-new-task-pulse {
+  animation: tasky-green-pulse 1.8s ease-in-out infinite;
+}

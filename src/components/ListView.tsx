@@ -1,11 +1,13 @@
 // @ts-nocheck
 import React from 'react';
+import { shouldPulseNewTask } from '../utils';
 
 export default function ListView({
   company,
   compBacklog,
   compWeekTasks,
   userRole,
+  currentUserName,
   handleDragStart,
   handleDragEnd,
   handleOpenModal,
@@ -27,19 +29,29 @@ export default function ListView({
             </span>
           </div>
           <div className="flex flex-wrap gap-2">
-            {compBacklog.map(task => (
-              <div
-                key={task.id}
-                draggable={userRole === 'admin'}
-                onDragStart={(e) => handleDragStart(e, task.id, task.date)}
-                onDragEnd={handleDragEnd}
-                onClick={() => handleOpenModal(task, formatDateKey(currentDate))}
-                className="bg-white px-3 py-1.5 rounded border border-amber-200 text-xs font-bold text-gray-800 cursor-grab flex items-center gap-2 shadow-2xs"
-              >
-                <span>{task.title}</span>
-                <span className="text-[10px] bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded">Unassigned</span>
-              </div>
-            ))}
+            {compBacklog.map(task => {
+              const isPulsingNew = shouldPulseNewTask(task, currentUserName, userRole);
+              return (
+                <div
+                  key={task.id}
+                  draggable={userRole === 'admin'}
+                  onDragStart={(e) => handleDragStart(e, task.id, task.date)}
+                  onDragEnd={handleDragEnd}
+                  onClick={() => handleOpenModal(task, formatDateKey(currentDate))}
+                  className={`bg-white px-3 py-1.5 rounded border border-amber-200 text-xs font-bold text-gray-800 cursor-grab flex items-center gap-2 shadow-2xs ${
+                    isPulsingNew ? 'animate-new-task-pulse ring-2 ring-emerald-500 bg-emerald-50/60' : ''
+                  }`}
+                >
+                  <span>{task.title}</span>
+                  {isPulsingNew && (
+                    <span className="text-[9px] font-bold px-1.5 py-0.2 rounded-full bg-emerald-500 text-white uppercase">
+                      ✨ New
+                    </span>
+                  )}
+                  <span className="text-[10px] bg-amber-200 text-amber-900 px-1.5 py-0.5 rounded">Unassigned</span>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
@@ -49,6 +61,7 @@ export default function ListView({
           const style = getPriorityStyle(task.priority);
           const isPastDue = isTaskPastDue(task);
           const isDueToday = !isPastDue && isTaskDueToday(task, task.instanceDate);
+          const isPulsingNew = shouldPulseNewTask(task, currentUserName, userRole);
 
           let borderClass = style.border;
           let bgClass = "bg-white";
@@ -60,11 +73,15 @@ export default function ListView({
             bgClass = "bg-amber-50/20";
           }
 
+          const pulseClass = isPulsingNew
+            ? "animate-new-task-pulse ring-2 ring-emerald-500 bg-emerald-50/40"
+            : "";
+
           return (
             <div
               key={`${task.id}-${task.instanceDate}`}
               onClick={() => handleOpenModal(task, task.instanceDate)}
-              className={`${bgClass} p-3 rounded border-l-4 ${borderClass} shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 cursor-pointer hover:shadow-md transition`}
+              className={`${bgClass} ${pulseClass} p-3 rounded border-l-4 ${borderClass} shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 cursor-pointer hover:shadow-md transition`}
             >
               <div className="flex items-start sm:items-center gap-3 sm:gap-4 w-full sm:w-2/3">
                 <div className="flex flex-col items-center justify-center bg-gray-50 rounded px-2.5 py-1 min-w-[50px] border border-gray-200">

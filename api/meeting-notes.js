@@ -12,12 +12,15 @@ const FREE_MEETING_MODELS = [
   'gemini-3.5-flash-lite'
 ];
 
-// Paid Tier 1 flagship models — used ONLY if all free models fail or hit quota
+// Paid Tier 1 flagship models — used ONLY after all free retries fail, preserving top quality
 const PAID_MEETING_MODELS = [
   'gemini-4-carbon',
   'gemini-3.1-pro-preview',
   'gemini-4-hydrogen'
 ];
+
+// Retry pauses (ms) on the FREE key before escalating to Paid
+const FREE_TIER_RETRY_DELAYS_MS = [0, 15000, 30000];
 
 const VAPID_PUBLIC_KEY =
   process.env.VAPID_PUBLIC_KEY ||
@@ -30,6 +33,8 @@ const VAPID_SUBJECT = process.env.VAPID_SUBJECT || 'mailto:admin@tasky.app';
 if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
   webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function discoverAvailableModels(apiKey, preferPro = true) {
   try {
@@ -180,8 +185,8 @@ async function uploadToGeminiFilesApi(audioBuffer, mimeType, displayName, gemini
   }
 
   let fileMeta = uploadJson.file;
-  for (let i = 0; i < 20 && fileMeta.state === 'PROCESSING'; i++) {
-    await new Promise(r => setTimeout(r, 1500));
+  for (let i = 0; i < 30 && fileMeta.state === 'PROCESSING'; i++) {
+    await sleep(1500);
     const pollRes = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/${fileMeta.name}?key=${geminiKey}`
     );
@@ -209,8 +214,22 @@ export default async function handler(req, res) {
   const paidKey = process.env.GEMINI_API_KEY;
 
   const keyPlans = [];
-  if (freeKey) keyPlans.push({ key: freeKey, models: FREE_MEETING_MODELS, tierLabel: 'free' });
-  if (paidKey && paidKey !== freeKey) keyPlans.push({ key: paidKey, models: PAID_MEETING_MODELS, tierLabel: 'paid' });
+  if (freeKey) {
+    keyPlans.push({
+      key: freeKey,
+      models: FREE_MEETING_MODELS,
+      tierLabel: 'free',
+      retryDelays: FREE_TIER_RETRY_DELAYS_MS
+    });
+  }
+  if (paidKey && paidKey !== freeKey) {
+    keyPlans.push({
+      key: paidKey,
+      models: PAID_MEETING_MODELS,
+      tierLabel: 'paid',
+      retryDelays: [0]
+    });
+  }
 
   if (keyPlans.length === 0) {
     return res.status(500).json({ error: 'GEMINI_FREE_API_KEY or GEMINI_API_KEY is not set in Vercel environment variables.' });
@@ -299,19 +318,19 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
     let geminiData = null;
     let modelUsed = '';
     let lastError = '';
+    let freeEscalationReason = '';
 
     for (const plan of keyPlans) {
       const currentKey = plan.key;
       activeKeyUsed = currentKey;
       uploadedGeminiFile = null;
       let contentPart;
-      let sawNotFound = false;
 
       if (reanalyzeTranscript) {
         contentPart = {
           text: `FULL MEETING TRANSCRIPT TO ANALYZE:\n\n${existingTranscript}`
         };
-      } else if (rawBuffer.byteLength > 19 * 1024 * 1024) {
+      } else if (rawBuffer.byteLength > 2 * 1024 * 1024) {
         uploadedGeminiFile = await uploadToGeminiFilesApi(
           rawBuffer,
           cleanMime,
@@ -379,34 +398,15 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
         }
       };
 
-      for (const model of plan.models) {
-        try {
-          const apiRes = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(requestBody)
-            }
-          );
-
-          const json = await apiRes.json();
-          if (apiRes.ok) {
-            geminiData = json;
-            modelUsed = `${model} (${plan.tierLabel})`;
-            break;
-          }
-          if (apiRes.status === 404) sawNotFound = true;
-          lastError = json.error?.message || `Gemini ${model} failed (${apiRes.status})`;
-        } catch (err) {
-          lastError = err.message;
+      for (let attempt = 0; attempt < plan.retryDelays.length; attempt++) {
+        const waitMs = plan.retryDelays[attempt];
+        if (waitMs > 0) {
+          await sleep(waitMs);
         }
-      }
 
-      if (!geminiData && sawNotFound) {
-        const discovered = await discoverAvailableModels(currentKey, true);
-        for (const model of discovered) {
-          if (plan.models.includes(model)) continue;
+        let sawNotFound = false;
+
+        for (const model of plan.models) {
           try {
             const apiRes = await fetch(
               `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
@@ -420,13 +420,52 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
             const json = await apiRes.json();
             if (apiRes.ok) {
               geminiData = json;
-              modelUsed = `${model} (${plan.tierLabel})`;
+              const suffix = plan.tierLabel === 'paid' && freeEscalationReason
+                ? `paid • ${freeEscalationReason}`
+                : plan.tierLabel;
+              modelUsed = `${model} (${suffix})`;
               break;
             }
-          } catch {
-            // continue
+            if (apiRes.status === 404) sawNotFound = true;
+            lastError = `${model} HTTP ${apiRes.status}: ${json.error?.message || 'failed'}`;
+            if (plan.tierLabel === 'free') {
+              freeEscalationReason = `free ${apiRes.status}`;
+            }
+          } catch (err) {
+            lastError = `${model} network error: ${err.message}`;
+            if (plan.tierLabel === 'free') {
+              freeEscalationReason = 'free timeout';
+            }
           }
         }
+
+        if (!geminiData && sawNotFound && attempt === 0) {
+          const discovered = await discoverAvailableModels(currentKey, true);
+          for (const model of discovered) {
+            if (plan.models.includes(model)) continue;
+            try {
+              const apiRes = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(requestBody)
+                }
+              );
+
+              const json = await apiRes.json();
+              if (apiRes.ok) {
+                geminiData = json;
+                modelUsed = `${model} (${plan.tierLabel})`;
+                break;
+              }
+            } catch {
+              // continue
+            }
+          }
+        }
+
+        if (geminiData) break;
       }
 
       if (uploadedGeminiFile?.name) {

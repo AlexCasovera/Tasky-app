@@ -60,6 +60,35 @@ export const deleteStorageUrls = async (urls = []) => {
   }
 };
 
+// --- NEW SAME-DAY / EMPLOYEE-CREATED TASK PULSE HELPER ---
+export const shouldPulseNewTask = (task, currentUserName, userRole) => {
+  if (!task || task.status === 'completed' || task.deletedAt) return false;
+  if (!currentUserName) return false;
+
+  const seenList = Array.isArray(task.seenBy) ? task.seenBy : [];
+  if (seenList.includes(currentUserName)) return false;
+
+  const normalizedRole = String(userRole || '').toLowerCase().trim();
+
+  // Admins: pulse ANY task created by an employee regardless of assignee or due date until opened
+  if (normalizedRole === 'admin') {
+    return String(task.createdByRole || '').toLowerCase().trim() === 'employee';
+  }
+
+  // Employees: pulse tasks assigned to them that were created today AND due today
+  const assignees = Array.isArray(task.assignees) ? task.assignees : [];
+  if (!assignees.includes(currentUserName)) return false;
+  if (!task.date || !task.createdAt) return false;
+
+  const todayStr = formatDateKey(new Date());
+  const createdLocalStr = formatDateKey(new Date(task.createdAt));
+  return Boolean(
+    createdLocalStr &&
+    createdLocalStr === todayStr &&
+    task.date === createdLocalStr
+  );
+};
+
 // --- RECURRENCE & SCHEDULE ENGINE ---
 export const isTaskScheduledOnDay = (task, dayOfWeekStr, dateStr) => {
   if (!task) return false;
@@ -446,6 +475,8 @@ export const mapToDb = (t) => {
     in_progress_dates: t.inProgressDates || [],
     paused_dates: t.pausedDates || [],
     created_by: t.createdBy || '',
+    created_by_role: t.createdByRole || 'admin',
+    seen_by: Array.isArray(t.seenBy) ? t.seenBy : [],
     is_overdue: t.isOverdue ?? false,
     overdue_notified: t.overdueNotified ?? false,
     is_long_term: t.isLongTerm ?? false,
@@ -519,6 +550,9 @@ export const mapFromDb = (r) => {
     inProgressDates: r.in_progress_dates || [],
     pausedDates: r.paused_dates || [],
     createdBy: r.created_by || '',
+    createdByRole: r.created_by_role || '',
+    seenBy: Array.isArray(r.seen_by) ? r.seen_by : [],
+    createdAt: r.created_at || null,
     isOverdue: r.is_overdue ?? false,
     overdueNotified: r.overdue_notified ?? false,
     isLongTerm: r.is_long_term ?? false,

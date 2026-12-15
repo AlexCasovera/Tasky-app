@@ -1,10 +1,13 @@
 // src/components/TaskBuilder.tsx
 // @ts-nocheck
-import React, { useState, useEffect } from 'react';
-import { formatDateKey, daysOfWeek, timeToDecimal, formatTimeLabel } from '../utils';
+import React, { useState, useEffect, useRef } from 'react';
+import { formatDateKey, daysOfWeek, timeToDecimal, formatTimeLabel, compressImage } from '../utils';
 import { supabase } from '../supabaseClient';
 
 export default function TaskBuilder({
+  userRole,
+  taskAttachments = [],
+  setTaskAttachments,
   setCurrentView, previousView, taskTitle, setTaskTitle, taskDesc, setTaskDesc, 
   taskCompany, setTaskCompany, masterCompanyList, taskPriority, setTaskPriority, 
   taskDate, setTaskDate, hasSpecificTime, setHasSpecificTime, startTime, setStartTime, 
@@ -20,11 +23,17 @@ export default function TaskBuilder({
   handleUpdateChecklistItem, handleRemoveChecklistItem,
   propertyName, setPropertyName, unitName, setUnitName, requireAiQc, setRequireAiQc
 }) {
+  const isAdmin = String(userRole || '').toLowerCase().trim() === 'admin';
+
   const [templates, setTemplates] = useState([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
   const [isUpdatingTemplate, setIsUpdatingTemplate] = useState(false);
   const [properties, setProperties] = useState([]);
   const [propertyUnits, setPropertyUnits] = useState([]);
+
+  const [isUploadingFile, setIsUploadingFile] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const fileInputRef = useRef(null);
 
   const formatUnitTags = (u) => {
     const tags = Array.isArray(u.blueprints) && u.blueprints.length > 0
@@ -57,9 +66,75 @@ export default function TaskBuilder({
   };
 
   useEffect(() => {
-    fetchTemplates();
-    fetchPropertiesAndUnits();
-  }, []);
+    if (isAdmin) {
+      fetchTemplates();
+      fetchPropertiesAndUnits();
+    } else {
+      // Enforce employee constraints & default all admin notifications ON
+      if (typeof setRecurrenceType === 'function') setRecurrenceType('once');
+      if (typeof setIsLongTerm === 'function') setIsLongTerm(false);
+      if (typeof setRequiresPhoto === 'function') setRequiresPhoto(false);
+      if (typeof setRequireAiQc === 'function') setRequireAiQc(false);
+      if (typeof setRequiresComment === 'function') setRequiresComment(false);
+      if (typeof setNotifyOnComplete === 'function') setNotifyOnComplete(true);
+      if (typeof setNotifyOnComment === 'function') setNotifyOnComment(true);
+      if (typeof setNotifyOnDeadlineChange === 'function') setNotifyOnDeadlineChange(true);
+      if (typeof setNotifyOnTaskCreated === 'function') setNotifyOnTaskCreated(true);
+    }
+  }, [isAdmin]);
+
+  const handleUploadBuilderFiles = async (fileList) => {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+
+    setIsUploadingFile(true);
+    try {
+      const uploadedItems = [];
+      for (let rawFile of files) {
+        const isImage = rawFile.type.startsWith('image/');
+        let fileToUpload = rawFile;
+
+        if (isImage) {
+          fileToUpload = await compressImage(rawFile, 1280, 1280, 0.7);
+        }
+
+        const fileExt = (fileToUpload.name || rawFile.name).split('.').pop() || 'jpg';
+        const fileName = `builder-${Date.now()}-${Math.random().toString(36).substring(2, 6)}.${fileExt}`;
+
+        const { error: uploadErr } = await supabase.storage
+          .from('task-proofs')
+          .upload(fileName, fileToUpload);
+
+        if (uploadErr) {
+          alert(`Upload failed for ${rawFile.name}: ${uploadErr.message}`);
+          continue;
+        }
+
+        const { data: { publicUrl } } = supabase.storage
+          .from('task-proofs')
+          .getPublicUrl(fileName);
+
+        uploadedItems.push({
+          name: rawFile.name,
+          url: publicUrl,
+          isImage
+        });
+      }
+
+      if (uploadedItems.length > 0 && typeof setTaskAttachments === 'function') {
+        setTaskAttachments(prev => [...(prev || []), ...uploadedItems]);
+      }
+    } finally {
+      setIsUploadingFile(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleRemoveBuilderAttachment = (idxToRemove) => {
+    if (typeof setTaskAttachments === 'function') {
+      setTaskAttachments(prev => (prev || []).filter((_, idx) => idx !== idxToRemove));
+    }
+  };
 
   const handlePropertySelection = (selectedPropName) => {
     if (typeof setPropertyName === 'function') setPropertyName(selectedPropName);
@@ -99,7 +174,6 @@ export default function TaskBuilder({
       if (tmpl.notify_on_deadline_change !== undefined && typeof setNotifyOnDeadlineChange === 'function') setNotifyOnDeadlineChange(Boolean(tmpl.notify_on_deadline_change));
       if (tmpl.notify_on_task_created !== undefined && typeof setNotifyOnTaskCreated === 'function') setNotifyOnTaskCreated(Boolean(tmpl.notify_on_task_created));
 
-      // Apply template default assignees if saved
       if (Array.isArray(tmpl.assignees) && typeof handleAddAssignee === 'function' && typeof handleRemoveAssignee === 'function') {
         (selectedAssignees || []).forEach(a => handleRemoveAssignee(a));
         tmpl.assignees.forEach(a => handleAddAssignee(a));
@@ -289,7 +363,7 @@ export default function TaskBuilder({
     if (!taskTitle || !taskTitle.trim()) {
       return alert('Please provide a task title before deploying a task.');
     }
-    if (requireAiQc && (!propertyName || !unitName)) {
+    if (isAdmin && requireAiQc && (!propertyName || !unitName)) {
       return alert('Please select both a Property and a Unit/Room for AI Photo QC verification.');
     }
     handleDeployTask();
@@ -299,49 +373,77 @@ export default function TaskBuilder({
     <div className="flex flex-col h-full animate-fade-in">
       <div className="flex justify-between items-center mb-6 border-b border-gray-300 pb-4">
         <div className="flex items-center gap-4">
-          <h1 className="text-3xl font-serif font-bold">Task Builder</h1>
-          <div className="flex items-center gap-2">
-            <select
-              value={selectedTemplateId}
-              onChange={(e) => {
-                const val = e.target.value;
-                setSelectedTemplateId(val);
-                if (val) handleApplyTemplate(val);
-              }}
-              className="px-3 py-1.5 text-xs font-semibold bg-white border border-gray-300 rounded shadow-xs hover:border-gray-400 focus:outline-none"
-            >
-              <option value="">⚡ Load Template...</option>
-              {templates.map(tmpl => (
-                <option key={tmpl.id} value={tmpl.id}>{tmpl.name || tmpl.title}</option>
-              ))}
-            </select>
-            {selectedTemplateId && (
-              <button
-                type="button"
-                onClick={() => handleDeleteTemplate(selectedTemplateId)}
-                title="Delete this template"
-                className="text-xs text-red-500 hover:text-red-700 font-bold px-2 py-1 rounded hover:bg-red-50 border border-transparent hover:border-red-200 transition"
+          <h1 className="text-3xl font-serif font-bold">
+            {isAdmin ? 'Task Builder' : 'Employee Task Builder'}
+          </h1>
+          {isAdmin && (
+            <div className="flex items-center gap-2">
+              <select
+                value={selectedTemplateId}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSelectedTemplateId(val);
+                  if (val) handleApplyTemplate(val);
+                }}
+                className="px-3 py-1.5 text-xs font-semibold bg-white border border-gray-300 rounded shadow-xs hover:border-gray-400 focus:outline-none"
               >
-                🗑️
-              </button>
-            )}
-          </div>
+                <option value="">⚡ Load Template...</option>
+                {templates.map(tmpl => (
+                  <option key={tmpl.id} value={tmpl.id}>{tmpl.name || tmpl.title}</option>
+                ))}
+              </select>
+              {selectedTemplateId && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteTemplate(selectedTemplateId)}
+                  title="Delete this template"
+                  className="text-xs text-red-500 hover:text-red-700 font-bold px-2 py-1 rounded hover:bg-red-50 border border-transparent hover:border-red-200 transition"
+                >
+                  🗑️
+                </button>
+              )}
+            </div>
+          )}
         </div>
-        <button onClick={() => setCurrentView(previousView === 'create' ? 'list' : previousView)} className="text-gray-500 hover:text-gray-800 font-semibold text-sm">✕ Cancel</button>
+        <button
+          disabled={isUploadingFile}
+          onClick={() => setCurrentView(previousView === 'create' ? 'list' : previousView)}
+          className="text-gray-500 hover:text-gray-800 font-semibold text-sm disabled:opacity-50"
+        >
+          ✕ Cancel
+        </button>
       </div>
 
-      <div className="flex gap-8 h-full">
-        <div className="w-1/2 flex flex-col gap-5 border-r border-gray-300 pr-8">
+      <div className="flex flex-col lg:flex-row gap-8 h-full">
+        {/* LEFT COLUMN: CORE TASK DETAILS & ATTACHMENTS */}
+        <div className="w-full lg:w-1/2 flex flex-col gap-5 lg:border-r border-gray-300 lg:pr-8">
           <div>
             <label className="block text-sm font-bold text-gray-700 mb-1">
-              Task Title <span className="text-[11px] font-normal text-gray-500">(Required to deploy; optional when saving a template)</span>
+              Task Title{' '}
+              {isAdmin && (
+                <span className="text-[11px] font-normal text-gray-500">
+                  (Required to deploy; optional when saving a template)
+                </span>
+              )}
             </label>
-            <input type="text" value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} placeholder="e.g., Service Espresso Machine (or leave blank for iCal templates)" className="w-full px-4 py-2 rounded border border-gray-300 focus:outline-none focus:ring-2 focus:ring-[#A9B1A6]" />
+            <input
+              type="text"
+              value={taskTitle}
+              onChange={(e) => setTaskTitle(e.target.value)}
+              placeholder={isAdmin ? 'e.g., Service Espresso Machine (or leave blank for iCal templates)' : 'e.g., Restock lobby coffee station'}
+              className="w-full px-4 py-2 rounded border border-gray-300 focus:outline-none focus:ring-2 focus:ring-[#A9B1A6]"
+            />
           </div>
           
           <div>
             <label className="block text-sm font-bold text-gray-700 mb-1">Description</label>
-            <textarea rows={3} value={taskDesc} onChange={(e) => setTaskDesc(e.target.value)} placeholder="Add instructions for this task..." className="w-full px-4 py-2 rounded border border-gray-300 focus:outline-none focus:ring-2 focus:ring-[#A9B1A6]"></textarea>
+            <textarea
+              rows={3}
+              value={taskDesc}
+              onChange={(e) => setTaskDesc(e.target.value)}
+              placeholder="Add instructions for this task..."
+              className="w-full px-4 py-2 rounded border border-gray-300 focus:outline-none focus:ring-2 focus:ring-[#A9B1A6]"
+            ></textarea>
           </div>
 
           <div className="flex gap-4">
@@ -382,25 +484,27 @@ export default function TaskBuilder({
                 </div>
               )}
               
-              <div className="mt-3 pt-3 border-t border-gray-200">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input 
-                    type="checkbox" 
-                    checked={isLongTerm} 
-                    onChange={(e) => {
-                      setIsLongTerm(e.target.checked);
-                      if (e.target.checked && taskDate === formatDateKey(new Date())) {
-                        setTaskDate('');
-                      } else if (!e.target.checked && taskDate === '') {
-                        setTaskDate(formatDateKey(new Date()));
-                      }
-                    }} 
-                    className="accent-[#A9B1A6] w-4 h-4" 
-                  />
-                  <span className="text-[11px] font-bold text-gray-800">📌 Mark as Long-Term / Pipeline Task</span>
-                </label>
-                <p className="text-[10px] text-gray-500 mt-1 ml-6">Pins this task to the top of the dashboard for constant visibility, with or without a deadline.</p>
-              </div>
+              {isAdmin && (
+                <div className="mt-3 pt-3 border-t border-gray-200">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input 
+                      type="checkbox" 
+                      checked={isLongTerm} 
+                      onChange={(e) => {
+                        setIsLongTerm(e.target.checked);
+                        if (e.target.checked && taskDate === formatDateKey(new Date())) {
+                          setTaskDate('');
+                        } else if (!e.target.checked && taskDate === '') {
+                          setTaskDate(formatDateKey(new Date()));
+                        }
+                      }} 
+                      className="accent-[#A9B1A6] w-4 h-4" 
+                    />
+                    <span className="text-[11px] font-bold text-gray-800">📌 Mark as Long-Term / Pipeline Task</span>
+                  </label>
+                  <p className="text-[10px] text-gray-500 mt-1 ml-6">Pins this task to the top of the dashboard for constant visibility, with or without a deadline.</p>
+                </div>
+              )}
             </div>
           </div>
 
@@ -420,64 +524,147 @@ export default function TaskBuilder({
               </select>
             </div>
           </div>
-        </div>
 
-        <div className="w-1/2 flex flex-col gap-4 overflow-y-auto pb-4">
-          <h3 className="font-bold text-gray-500 uppercase tracking-wider text-xs mb-1">Modular Logic Settings</h3>
-          
-          <div className="bg-white p-4 rounded border border-gray-200 shadow-sm">
-            <h4 className="font-bold text-sm mb-2">Recurrence Engine</h4>
-            <select 
-              value={recurrenceType}
-              onChange={(e) => setRecurrenceType(e.target.value)}
-              className="w-full px-3 py-2 text-sm rounded border border-gray-300 bg-gray-50 mb-2 focus:outline-none">
-              <option value="once">One-time Task</option>
-              <option value="fixed">Recurring Tasks</option>
-              <option value="completion">Multi-Step Tasks</option>
-            </select>
+          {/* ATTACH IMAGES / REFERENCE FILES DIRECTLY FROM BUILDER */}
+          <div
+            onDragOver={(e) => { e.preventDefault(); setIsDraggingFile(true); }}
+            onDragLeave={() => setIsDraggingFile(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDraggingFile(false);
+              if (e.dataTransfer.files?.length) handleUploadBuilderFiles(e.dataTransfer.files);
+            }}
+            className={`p-3.5 rounded-lg border-2 border-dashed transition flex flex-col gap-2.5 ${
+              isDraggingFile
+                ? 'border-amber-600 bg-amber-100/70'
+                : 'border-amber-300 bg-white'
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.csv,.txt"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) handleUploadBuilderFiles(e.target.files);
+              }}
+            />
 
-            {recurrenceType === 'fixed' && (
-              <div className="flex flex-col gap-3 mt-3 pt-3 border-t border-gray-100">
-                <div>
-                  <span className="block text-xs font-semibold text-gray-600 mb-2">Active Days of the Week:</span>
-                  <div className="flex gap-1">
-                    {daysOfWeek.map(day => (
-                      <button 
-                        key={day}
-                        type="button"
-                        onClick={() => toggleDay(day)}
-                        className={`flex-1 py-1 text-xs font-bold rounded border ${activeDays.includes(day) ? 'bg-[#A9B1A6] text-white border-[#A9B1A6]' : 'bg-white text-gray-500 border-gray-300'}`}>
-                        {day}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="flex items-center gap-6">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold text-gray-600">Repeat every:</span>
-                    <input
-                      type="number"
-                      min="1"
-                      value={Math.max(1, Math.round(cadenceDays / 7))}
-                      onChange={(e) => setCadenceDays(Math.max(1, Number(e.target.value)) * 7)}
-                      className="border border-gray-300 rounded px-2 py-1 text-sm w-16 text-center focus:outline-none"
-                    />
-                    <span className="text-xs font-semibold text-gray-600">weeks</span>
-                  </div>
-                </div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="text-xs font-bold text-amber-950 flex items-center gap-1">
+                  📎 Attach Reference Photos or Files
+                </span>
+                <span className="text-[10px] text-gray-500 block">
+                  {isUploadingFile
+                    ? '⏳ Compressing & uploading...'
+                    : 'Optional — upload or drag and drop images, PDFs, etc. before deploying.'}
+                </span>
               </div>
-            )}
+              <button
+                type="button"
+                disabled={isUploadingFile}
+                onClick={() => fileInputRef.current?.click()}
+                className="bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-300 px-3 py-1.5 rounded text-xs font-bold shrink-0 transition disabled:opacity-50"
+              >
+                {isUploadingFile ? 'Uploading...' : '+ Attach Image / File'}
+              </button>
+            </div>
 
-            {recurrenceType === 'completion' && (
-              <div className="flex items-center gap-2 mt-3 pt-3 border-t border-gray-100">
-                <span className="text-sm text-gray-600">Re-deploy task</span>
-                <input type="number" value={cadenceDays} onChange={(e) => setCadenceDays(Number(e.target.value))} className="w-12 p-1 border rounded text-center font-bold" />
-                <span className="text-sm text-gray-600">days after completion</span>
+            {Array.isArray(taskAttachments) && taskAttachments.length > 0 && (
+              <div className="flex flex-wrap gap-2 pt-2 border-t border-gray-100">
+                {taskAttachments.map((att, idx) => (
+                  <div
+                    key={`${att.url}-${idx}`}
+                    className="bg-gray-50 border border-gray-300 rounded p-1.5 flex items-center gap-2 text-xs shadow-2xs max-w-full"
+                  >
+                    {att.isImage ? (
+                      <img
+                        src={att.url}
+                        alt={att.name}
+                        className="w-10 h-10 rounded object-cover border border-gray-200 shrink-0"
+                      />
+                    ) : (
+                      <span className="text-base shrink-0">📄</span>
+                    )}
+                    <span className="text-[11px] font-semibold text-gray-700 truncate max-w-[160px]">
+                      {att.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveBuilderAttachment(idx)}
+                      title="Remove attachment"
+                      className="text-red-500 hover:text-red-700 font-bold text-xs px-1"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
           </div>
+        </div>
 
-          {recurrenceType === 'completion' && (
+        {/* RIGHT COLUMN: MODULAR LOGIC SETTINGS */}
+        <div className="w-full lg:w-1/2 flex flex-col gap-4 overflow-y-auto pb-4">
+          <h3 className="font-bold text-gray-500 uppercase tracking-wider text-xs mb-1">Modular Logic Settings</h3>
+          
+          {isAdmin && (
+            <div className="bg-white p-4 rounded border border-gray-200 shadow-sm">
+              <h4 className="font-bold text-sm mb-2">Recurrence Engine</h4>
+              <select 
+                value={recurrenceType}
+                onChange={(e) => setRecurrenceType(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded border border-gray-300 bg-gray-50 mb-2 focus:outline-none">
+                <option value="once">One-time Task</option>
+                <option value="fixed">Recurring Tasks</option>
+                <option value="completion">Multi-Step Tasks</option>
+              </select>
+
+              {recurrenceType === 'fixed' && (
+                <div className="flex flex-col gap-3 mt-3 pt-3 border-t border-gray-100">
+                  <div>
+                    <span className="block text-xs font-semibold text-gray-600 mb-2">Active Days of the Week:</span>
+                    <div className="flex gap-1">
+                      {daysOfWeek.map(day => (
+                        <button 
+                          key={day}
+                          type="button"
+                          onClick={() => toggleDay(day)}
+                          className={`flex-1 py-1 text-xs font-bold rounded border ${activeDays.includes(day) ? 'bg-[#A9B1A6] text-white border-[#A9B1A6]' : 'bg-white text-gray-500 border-gray-300'}`}>
+                          {day}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-6">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-gray-600">Repeat every:</span>
+                      <input
+                        type="number"
+                        min="1"
+                        value={Math.max(1, Math.round(cadenceDays / 7))}
+                        onChange={(e) => setCadenceDays(Math.max(1, Number(e.target.value)) * 7)}
+                        className="border border-gray-300 rounded px-2 py-1 text-sm w-16 text-center focus:outline-none"
+                      />
+                      <span className="text-xs font-semibold text-gray-600">weeks</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {recurrenceType === 'completion' && (
+                <div className="flex items-center gap-2 mt-3 pt-3 border-t border-gray-100">
+                  <span className="text-sm text-gray-600">Re-deploy task</span>
+                  <input type="number" value={cadenceDays} onChange={(e) => setCadenceDays(Number(e.target.value))} className="w-12 p-1 border rounded text-center font-bold" />
+                  <span className="text-sm text-gray-600">days after completion</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {isAdmin && recurrenceType === 'completion' && (
             <div className="bg-white p-4 rounded border border-gray-200 shadow-sm">
               <div className="flex justify-between items-center mb-2">
                 <h4 className="font-bold text-sm">Multi-Step Task Chaining Engine</h4>
@@ -524,9 +711,11 @@ export default function TaskBuilder({
           )}
 
           <div className="bg-white p-4 rounded border border-gray-200 shadow-sm">
-            <h4 className="font-bold text-sm mb-2">Proof of Work & Permissions</h4>
+            <h4 className="font-bold text-sm mb-2">
+              {isAdmin ? 'Proof of Work & Permissions' : 'Checklist & Permissions'}
+            </h4>
             <div className="flex flex-col gap-2">
-              <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer border-b pb-2 mb-2 border-gray-100">
+              <label className={`flex items-center gap-2 text-sm text-gray-700 cursor-pointer ${isAdmin ? 'border-b pb-2 mb-2 border-gray-100' : ''}`}>
                 <input type="checkbox" checked={requireChecklist} onChange={(e) => setRequireChecklist(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Require Checklist Completion (Mandatory items)
               </label>
               
@@ -546,112 +735,128 @@ export default function TaskBuilder({
                 </div>
               )}
 
-              <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
-                <input type="checkbox" checked={requiresPhoto} onChange={(e) => setRequiresPhoto(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Require proof of work upload (Mandatory to complete)
-              </label>
+              {isAdmin && (
+                <>
+                  <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
+                    <input type="checkbox" checked={requiresPhoto} onChange={(e) => setRequiresPhoto(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Require proof of work upload (Mandatory to complete)
+                  </label>
 
-              <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={Boolean(requireAiQc)}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    if (typeof setRequireAiQc === 'function') setRequireAiQc(checked);
-                    if (checked && typeof setRequiresPhoto === 'function') setRequiresPhoto(true);
-                  }}
-                  className="accent-blue-600 w-4 h-4"
-                />
-                <span>🤖 Require AI Photo QC (Verify against room standards)</span>
-              </label>
+                  <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(requireAiQc)}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        if (typeof setRequireAiQc === 'function') setRequireAiQc(checked);
+                        if (checked && typeof setRequiresPhoto === 'function') setRequiresPhoto(true);
+                      }}
+                      className="accent-blue-600 w-4 h-4"
+                    />
+                    <span>🤖 Require AI Photo QC (Verify against room standards)</span>
+                  </label>
 
-              {requireAiQc && (
-                <div className="bg-blue-50/70 p-3 rounded border border-blue-200 flex flex-col gap-2 text-xs ml-6">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-blue-900">
-                    Target Property & Room Blueprints
-                  </span>
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Property</label>
-                      <select
-                        value={propertyName || ''}
-                        onChange={(e) => handlePropertySelection(e.target.value)}
-                        className="w-full p-1.5 border border-blue-300 rounded bg-white font-bold"
-                      >
-                        <option value="">Select Property...</option>
-                        {properties.map(p => (
-                          <option key={p.id} value={p.name}>{p.name}</option>
-                        ))}
-                      </select>
+                  {requireAiQc && (
+                    <div className="bg-blue-50/70 p-3 rounded border border-blue-200 flex flex-col gap-2 text-xs ml-6">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-blue-900">
+                        Target Property & Room Blueprints
+                      </span>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Property</label>
+                          <select
+                            value={propertyName || ''}
+                            onChange={(e) => handlePropertySelection(e.target.value)}
+                            className="w-full p-1.5 border border-blue-300 rounded bg-white font-bold"
+                          >
+                            <option value="">Select Property...</option>
+                            {properties.map(p => (
+                              <option key={p.id} value={p.name}>{p.name}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Unit / Room</label>
+                          <select
+                            value={unitName || ''}
+                            disabled={!propertyName}
+                            onChange={(e) => typeof setUnitName === 'function' && setUnitName(e.target.value)}
+                            className="w-full p-1.5 border border-blue-300 rounded bg-white font-bold disabled:opacity-50"
+                          >
+                            <option value="">Select Unit...</option>
+                            {filteredUnitsForSelectedProp.map(u => (
+                              <option key={u.id} value={u.unit_name}>
+                                {u.unit_name}{formatUnitTags(u)}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Unit / Room</label>
-                      <select
-                        value={unitName || ''}
-                        disabled={!propertyName}
-                        onChange={(e) => typeof setUnitName === 'function' && setUnitName(e.target.value)}
-                        className="w-full p-1.5 border border-blue-300 rounded bg-white font-bold disabled:opacity-50"
-                      >
-                        <option value="">Select Unit...</option>
-                        {filteredUnitsForSelectedProp.map(u => (
-                          <option key={u.id} value={u.unit_name}>
-                            {u.unit_name}{formatUnitTags(u)}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-                </div>
+                  )}
+
+                  <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
+                    <input type="checkbox" checked={requiresComment} onChange={(e) => setRequiresComment(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Require execution notes/comment to complete
+                  </label>
+                </>
               )}
 
-              <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
-                <input type="checkbox" checked={requiresComment} onChange={(e) => setRequiresComment(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Require execution notes/comment to complete
-              </label>
               <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer border-t pt-2 mt-1 border-gray-100">
                 <input type="checkbox" checked={allowAssigneeDeadlineChange} onChange={(e) => setAllowAssigneeDeadlineChange(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Allow Employee to Adjust Deadline Date
               </label>
             </div>
           </div>
 
-          <div className="bg-[#A9B1A6]/10 p-4 rounded border border-[#A9B1A6]/30">
-            <h4 className="font-bold text-sm mb-2 text-gray-800">Admin Notification Rules</h4>
-            <div className="flex flex-col gap-2">
-              <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
-                <input type="checkbox" checked={notifyOnComplete} onChange={(e) => setNotifyOnComplete(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Notify me when task is completed
-              </label>
-              <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
-                <input type="checkbox" checked={notifyOnComment} onChange={(e) => setNotifyOnComment(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Notify me if new comment/files have been added
-              </label>
-              <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
-                <input type="checkbox" checked={notifyOnDeadlineChange} onChange={(e) => setNotifyOnDeadlineChange(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Notify me when employee changes deadline
-              </label>
-              <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
-                <input type="checkbox" checked={notifyOnTaskCreated} onChange={(e) => setNotifyOnTaskCreated(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Notify me when new task has been added
-              </label>
+          {isAdmin && (
+            <div className="bg-[#A9B1A6]/10 p-4 rounded border border-[#A9B1A6]/30">
+              <h4 className="font-bold text-sm mb-2 text-gray-800">Admin Notification Rules</h4>
+              <div className="flex flex-col gap-2">
+                <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
+                  <input type="checkbox" checked={notifyOnComplete} onChange={(e) => setNotifyOnComplete(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Notify me when task is completed
+                </label>
+                <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
+                  <input type="checkbox" checked={notifyOnComment} onChange={(e) => setNotifyOnComment(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Notify me if new comment/files have been added
+                </label>
+                <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
+                  <input type="checkbox" checked={notifyOnDeadlineChange} onChange={(e) => setNotifyOnDeadlineChange(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Notify me when employee changes deadline
+                </label>
+                <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer">
+                  <input type="checkbox" checked={notifyOnTaskCreated} onChange={(e) => setNotifyOnTaskCreated(e.target.checked)} className="accent-[#A9B1A6] w-4 h-4" /> Notify me when new task has been added
+                </label>
+              </div>
             </div>
-          </div>
+          )}
 
         </div>
       </div>
 
       <div className="mt-auto pt-6 border-t border-gray-300 flex justify-end gap-3 flex-wrap">
-        {selectedTemplateId && (
+        {isAdmin && selectedTemplateId && (
           <button
             type="button"
-            disabled={isUpdatingTemplate}
+            disabled={isUpdatingTemplate || isUploadingFile}
             onClick={handleUpdateCurrentTemplate}
             className="bg-blue-50 text-blue-900 border border-blue-300 px-5 py-3 rounded font-bold shadow-xs hover:bg-blue-100 transition text-sm flex items-center gap-2 disabled:opacity-50"
           >
             🔄 {isUpdatingTemplate ? 'Updating...' : 'Update Template'}
           </button>
         )}
-        <button 
-          type="button" 
-          onClick={handleSaveAsTemplate} 
-          className="bg-gray-200 text-gray-800 px-6 py-3 rounded font-bold shadow-xs hover:bg-gray-300 transition text-sm flex items-center gap-2"
+        {isAdmin && (
+          <button 
+            type="button" 
+            disabled={isUploadingFile}
+            onClick={handleSaveAsTemplate} 
+            className="bg-gray-200 text-gray-800 px-6 py-3 rounded font-bold shadow-xs hover:bg-gray-300 transition text-sm flex items-center gap-2 disabled:opacity-50"
+          >
+            💾 Save as Template
+          </button>
+        )}
+        <button
+          disabled={isUploadingFile}
+          onClick={handleValidateAndDeploy}
+          className="bg-[#333333] text-white px-8 py-3 rounded font-bold shadow-sm hover:bg-black transition disabled:opacity-50"
         >
-          💾 Save as Template
+          {isUploadingFile ? 'Waiting for upload...' : 'Deploy Task'}
         </button>
-        <button onClick={handleValidateAndDeploy} className="bg-[#333333] text-white px-8 py-3 rounded font-bold shadow-sm hover:bg-black transition">Deploy Task</button>
       </div>
     </div>
   );

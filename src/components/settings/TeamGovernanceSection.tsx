@@ -34,16 +34,18 @@ export default function TeamGovernanceSection({
   const [memberSupplyAccess, setMemberSupplyAccess] = useState(false);
   const [memberSupplyCompanies, setMemberSupplyCompanies] = useState([]);
   const [memberAllowInProgress, setMemberAllowInProgress] = useState(false);
+  const [memberCanCreateTasks, setMemberCanCreateTasks] = useState(false);
   const [memberMeetingNotesAccess, setMemberMeetingNotesAccess] = useState(false);
   const [memberReceiptScannerAccess, setMemberReceiptScannerAccess] = useState(false);
 
   const handleOpenEditMemberCustom = (member) => {
     handleOpenEditMember(member);
     setOriginalMemberName(member.name || '');
-    setMemberPassword(''); // Keep blank unless admin enters a new password to reset
+    setMemberPassword('');
     setMemberInventoryAccess(Boolean(member.inventoryAccess));
     setMemberSupplyAccess(Boolean(member.supplySheetAccess));
     setMemberAllowInProgress(Boolean(member.allowInProgress || member.allow_in_progress));
+    setMemberCanCreateTasks(Boolean(member.canCreateTasks || member.can_create_tasks));
     setMemberMeetingNotesAccess(Boolean(member.meetingNotesAccess || member.meeting_notes_access));
     setMemberReceiptScannerAccess(Boolean(member.receiptScannerAccess || member.receipt_scanner_access));
     const rawComps = member.supplySheetCompanies || [];
@@ -56,6 +58,7 @@ export default function TeamGovernanceSection({
     setMemberInventoryAccess(false);
     setMemberSupplyAccess(false);
     setMemberAllowInProgress(false);
+    setMemberCanCreateTasks(false);
     setMemberMeetingNotesAccess(false);
     setMemberReceiptScannerAccess(false);
     setMemberSupplyCompanies([]);
@@ -99,6 +102,7 @@ export default function TeamGovernanceSection({
         role: memberRole,
         color: memberColor,
         allowInProgress: memberAllowInProgress,
+        canCreateTasks: memberCanCreateTasks,
         meetingNotesAccess: memberMeetingNotesAccess,
         receiptScannerAccess: memberReceiptScannerAccess,
         inventoryAccess: memberInventoryAccess,
@@ -141,6 +145,7 @@ export default function TeamGovernanceSection({
           supplySheetAccess: Boolean(p.supply_sheet_access),
           supplySheetCompanies: p.supply_sheet_companies || [],
           allowInProgress: Boolean(p.allow_in_progress),
+          canCreateTasks: Boolean(p.can_create_tasks),
           meetingNotesAccess: Boolean(p.meeting_notes_access),
           receiptScannerAccess: Boolean(p.receipt_scanner_access)
         })));
@@ -183,6 +188,11 @@ export default function TeamGovernanceSection({
                 <div>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className="font-bold text-xs text-gray-800">{member.name} ({member.role.toUpperCase()})</span>
+                    {member.canCreateTasks && (
+                      <span className="text-[9px] font-bold bg-lime-100 text-lime-900 px-1 py-0.2 rounded uppercase">
+                        ➕ Task Builder
+                      </span>
+                    )}
                     {member.allowInProgress && (
                       <span className="text-[9px] font-bold bg-amber-100 text-amber-900 px-1 py-0.2 rounded uppercase">
                         ▶️ In-Progress
@@ -322,6 +332,16 @@ export default function TeamGovernanceSection({
 
         {/* PERMISSION CONTROLS */}
         <div className="mt-2 pt-2 border-t border-gray-100 flex flex-col gap-2.5">
+          <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={memberCanCreateTasks}
+              onChange={(e) => setMemberCanCreateTasks(e.target.checked)}
+              className="accent-lime-700 w-3.5 h-3.5 cursor-pointer"
+            />
+            <span className="font-bold">Grant Access to ➕ Employee Task Builder (One-Time & Checklist Tasks)</span>
+          </label>
+
           <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
             <input
               type="checkbox"

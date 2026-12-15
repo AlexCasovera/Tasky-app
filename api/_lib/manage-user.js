@@ -1,4 +1,4 @@
-// api/manage-user.js
+// api/_lib/manage-user.js
 import { createClient } from '@supabase/supabase-js';
 
 export default async function handler(req, res) {
@@ -22,7 +22,6 @@ export default async function handler(req, res) {
     auth: { autoRefreshToken: false, persistSession: false }
   });
 
-  // Verify the caller is an authenticated Admin
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
   if (!token) {
@@ -55,6 +54,7 @@ export default async function handler(req, res) {
     role = 'employee',
     color = '#2A9D8F',
     allowInProgress = false,
+    canCreateTasks = false,
     meetingNotesAccess = false,
     receiptScannerAccess = false,
     inventoryAccess = false,
@@ -82,7 +82,6 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: 'Password must be at least 6 characters.' });
       }
 
-      // 1. Create confirmed Supabase Auth user
       const { data: createdAuth, error: createAuthErr } = await supabaseAdmin.auth.admin.createUser({
         email: cleanEmail,
         password: cleanPassword,
@@ -96,7 +95,6 @@ export default async function handler(req, res) {
 
       const newUserId = createdAuth.user.id;
 
-      // 2. Create/upsert matching profiles record
       const profilePayload = {
         id: newUserId,
         name: cleanName,
@@ -106,6 +104,7 @@ export default async function handler(req, res) {
         color: color || '#2A9D8F',
         slack_user_id: cleanSlackId || null,
         allow_in_progress: Boolean(allowInProgress),
+        can_create_tasks: Boolean(canCreateTasks),
         meeting_notes_access: Boolean(meetingNotesAccess),
         receipt_scanner_access: Boolean(receiptScannerAccess),
         inventory_access: Boolean(inventoryAccess),
@@ -118,7 +117,6 @@ export default async function handler(req, res) {
         .upsert(profilePayload);
 
       if (profileErr) {
-        // Roll back Auth user if profile insert fails
         await supabaseAdmin.auth.admin.deleteUser(newUserId).catch(() => {});
         return res.status(400).json({ error: `Profile save failed: ${profileErr.message}` });
       }
@@ -134,6 +132,7 @@ export default async function handler(req, res) {
           color: profilePayload.color,
           slackUserId: cleanSlackId,
           allowInProgress: profilePayload.allow_in_progress,
+          canCreateTasks: profilePayload.can_create_tasks,
           meetingNotesAccess: profilePayload.meeting_notes_access,
           receiptScannerAccess: profilePayload.receipt_scanner_access,
           inventoryAccess: profilePayload.inventory_access,
@@ -154,7 +153,6 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: 'New password must be at least 6 characters.' });
       }
 
-      // 1. Update Auth email and/or password if changed/provided
       const authUpdates = {
         email: cleanEmail,
         email_confirm: true,
@@ -173,7 +171,6 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: `Auth update failed: ${updateAuthErr.message}` });
       }
 
-      // 2. Update profiles table
       const profileUpdates = {
         name: cleanName,
         initials,
@@ -182,6 +179,7 @@ export default async function handler(req, res) {
         color: color || '#2A9D8F',
         slack_user_id: cleanSlackId || null,
         allow_in_progress: Boolean(allowInProgress),
+        can_create_tasks: Boolean(canCreateTasks),
         meeting_notes_access: Boolean(meetingNotesAccess),
         receipt_scanner_access: Boolean(receiptScannerAccess),
         inventory_access: Boolean(inventoryAccess),
@@ -198,7 +196,6 @@ export default async function handler(req, res) {
         return res.status(400).json({ error: `Profile update failed: ${profileErr.message}` });
       }
 
-      // 3. If the employee's name changed, update their name on existing tasks & managers
       const trimmedOldName = String(oldName || '').trim();
       if (trimmedOldName && trimmedOldName !== cleanName) {
         const { data: assignedTasks } = await supabaseAdmin
@@ -240,6 +237,7 @@ export default async function handler(req, res) {
           color: profileUpdates.color,
           slackUserId: cleanSlackId,
           allowInProgress: profileUpdates.allow_in_progress,
+          canCreateTasks: profileUpdates.can_create_tasks,
           meetingNotesAccess: profileUpdates.meeting_notes_access,
           receiptScannerAccess: profileUpdates.receipt_scanner_access,
           inventoryAccess: profileUpdates.inventory_access,

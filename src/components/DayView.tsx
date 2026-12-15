@@ -1,6 +1,6 @@
 // @ts-nocheck
 import React from 'react';
-import { getCompanyBadgeStyle } from '../utils';
+import { getCompanyBadgeStyle, shouldPulseNewTask } from '../utils';
 
 export default function DayView({
   visibleMembers,
@@ -11,6 +11,7 @@ export default function DayView({
   daysOfWeek,
   handleDropSlot,
   userRole,
+  currentUserName,
   resizingTaskId,
   handleDragStart,
   handleDragEnd,
@@ -60,33 +61,39 @@ export default function DayView({
                   onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }}
                   onDrop={(e) => handleDropSlot(e, dayDateStr, null, member.name, true)}
                 >
-                  {allDayTasks.map(task => (
-                    <div
-                      key={task.id}
-                      draggable={userRole === 'admin' && !resizingTaskId}
-                      onDragStart={(e) => handleDragStart(e, task.id, dayDateStr)}
-                      onDragEnd={handleDragEnd}
-                      onClick={() => handleOpenModal(task, dayDateStr)}
-                      style={{ backgroundColor: member.color }}
-                      className={`text-white text-[10px] font-semibold px-2 py-1 rounded shadow-sm flex flex-col gap-0.5 ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''}`}
-                    >
-                      <span className="truncate font-bold">{task.title}</span>
-                      {(task.company || task.templateName) && (
-                        <div className="flex items-center gap-1 flex-wrap">
-                          {task.company && (
-                            <span className={`text-[8px] font-bold px-1.5 py-0.2 rounded border leading-tight ${getCompanyBadgeStyle(task.company)}`}>
-                              {task.company}
-                            </span>
-                          )}
-                          {task.templateName && (
-                            <span className="text-[8px] font-bold px-1.5 py-0.2 rounded bg-white/95 text-gray-800 border border-gray-300 leading-tight">
-                              📋 {task.templateName}
-                            </span>
-                          )}
+                  {allDayTasks.map(task => {
+                    const isPulsingNew = shouldPulseNewTask(task, currentUserName, userRole);
+                    return (
+                      <div
+                        key={task.id}
+                        draggable={userRole === 'admin' && !resizingTaskId}
+                        onDragStart={(e) => handleDragStart(e, task.id, dayDateStr)}
+                        onDragEnd={handleDragEnd}
+                        onClick={() => handleOpenModal(task, dayDateStr)}
+                        style={{ backgroundColor: member.color }}
+                        className={`text-white text-[10px] font-semibold px-2 py-1 rounded shadow-sm flex flex-col gap-0.5 ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition ${isPulsingNew ? 'animate-new-task-pulse ring-2 ring-emerald-400' : isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''}`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate font-bold">{task.title}</span>
+                          {isPulsingNew && <span className="bg-emerald-500 text-white text-[8px] font-bold px-1 rounded shrink-0">NEW</span>}
                         </div>
-                      )}
-                    </div>
-                  ))}
+                        {(task.company || task.templateName) && (
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {task.company && (
+                              <span className={`text-[8px] font-bold px-1.5 py-0.2 rounded border leading-tight ${getCompanyBadgeStyle(task.company)}`}>
+                                {task.company}
+                              </span>
+                            )}
+                            {task.templateName && (
+                              <span className="text-[8px] font-bold px-1.5 py-0.2 rounded bg-white/95 text-gray-800 border border-gray-300 leading-tight">
+                                📋 {task.templateName}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })}
@@ -150,6 +157,7 @@ export default function DayView({
                   {memberColTasks.map(task => {
                     const layout = layouts[task.id] || { left: '0%', width: '100%', startPx: 0, heightPx: 80, isFlex: false };
                     const isFlex = layout.isFlex;
+                    const isPulsingNew = shouldPulseNewTask(task, currentUserName, userRole);
 
                     return (
                       <div
@@ -165,7 +173,7 @@ export default function DayView({
                           width: layout.width, 
                           backgroundColor: member.color 
                         }}
-                        className={`absolute text-white rounded-md p-2 shadow-md border-l-4 ${isTaskPastDue(task) ? 'border-red-500 ring-2 ring-red-400' : 'border-black/20'} ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition z-10 flex flex-col justify-between overflow-hidden ${isFlex ? 'opacity-95' : ''}`}>
+                        className={`absolute text-white rounded-md p-2 shadow-md border-l-4 ${isPulsingNew ? 'animate-new-task-pulse border-emerald-300 ring-2 ring-emerald-400' : isTaskPastDue(task) ? 'border-red-500 ring-2 ring-red-400' : 'border-black/20'} ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:brightness-110 transition z-10 flex flex-col justify-between overflow-hidden ${isFlex ? 'opacity-95' : ''}`}>
                         
                         {!isFlex && userRole === 'admin' && (
                           <div 
@@ -179,7 +187,9 @@ export default function DayView({
                             <h4 className="font-bold text-xs leading-tight drop-shadow-sm truncate">
                               {task.title}
                             </h4>
-                            {isTaskPastDue(task) ? (
+                            {isPulsingNew ? (
+                              <span className="bg-emerald-500 text-white text-[8px] font-bold px-1 rounded shrink-0">NEW</span>
+                            ) : isTaskPastDue(task) ? (
                               <span className="bg-red-600 text-[8px] font-bold px-1 rounded shrink-0">OVERDUE</span>
                             ) : (
                               isFlex && <span className="bg-black/30 text-[8px] font-bold px-1 rounded shrink-0">ALL-DAY</span>

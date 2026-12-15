@@ -53,6 +53,7 @@ export default function Header({
 
   const normalizedRole = String(userRole || currentProfile?.role || '').toLowerCase().trim();
   const isAdmin = normalizedRole === 'admin';
+  const canCreateTasks = isAdmin || Boolean(currentProfile?.canCreateTasks);
   const hasSupplyAccess = isAdmin || Boolean(currentProfile?.supplySheetAccess);
   const hasInventoryAccess = isAdmin || Boolean(currentProfile?.inventoryAccess);
   const hasToolsAccess = isAdmin || Boolean(currentProfile?.meetingNotesAccess) || Boolean(currentProfile?.receiptScannerAccess);
@@ -313,7 +314,7 @@ export default function Header({
               ⚙️
             </button>
 
-            {isAdmin && currentView !== 'create' && (
+            {canCreateTasks && currentView !== 'create' && (
               <button onClick={handleOpenCreateView} className="bg-[#5B7049] text-white px-4 py-2 rounded text-xs font-bold shadow-sm hover:bg-[#465638] transition">
                 + New Task
               </button>

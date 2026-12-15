@@ -1,6 +1,6 @@
 // @ts-nocheck
 import React from 'react';
-import { getCompanyBadgeStyle } from '../utils';
+import { getCompanyBadgeStyle, shouldPulseNewTask } from '../utils';
 
 export default function MonthView({
   daysOfWeek,
@@ -13,6 +13,7 @@ export default function MonthView({
   handleDropSlot,
   getMemberConfig,
   userRole,
+  currentUserName,
   resizingTaskId,
   handleDragStart,
   handleDragEnd,
@@ -50,6 +51,7 @@ export default function MonthView({
               <div className="flex flex-col gap-1.5 mt-1 overflow-y-auto max-h-36">
                 {pendingDayTasks.map(task => {
                   const member = getMemberConfig(task.assignees && task.assignees[0]);
+                  const isPulsingNew = shouldPulseNewTask(task, currentUserName, userRole);
                   return (
                     <div 
                       key={`${task.id}-${dateStr}`} 
@@ -58,10 +60,11 @@ export default function MonthView({
                       onDragEnd={handleDragEnd}
                       onClick={() => handleOpenModal(task, dateStr)}
                       style={{ backgroundColor: member.color }}
-                      className={`text-white text-[10px] font-semibold p-1.5 rounded ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:opacity-90 shadow-2xs flex flex-col gap-1 ${isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''} ${isCurrentMonthCell ? 'opacity-100' : 'opacity-40 grayscale'}`}>
+                      className={`text-white text-[10px] font-semibold p-1.5 rounded ${userRole === 'admin' && !resizingTaskId ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'} hover:opacity-90 shadow-2xs flex flex-col gap-1 ${isPulsingNew ? 'animate-new-task-pulse ring-2 ring-emerald-400' : isTaskPastDue(task) ? 'ring-2 ring-red-500' : ''} ${isCurrentMonthCell ? 'opacity-100' : 'opacity-40 grayscale'}`}>
                       <div className="flex items-center justify-between gap-1">
                         <span className="truncate font-bold leading-tight">{task.title}</span>
                         <div className="flex items-center gap-0.5 shrink-0">
+                          {isPulsingNew && <span className="text-[7px] bg-emerald-500 px-1 rounded font-bold">NEW</span>}
                           {isTaskPastDue(task) && <span className="text-[8px] bg-red-600 px-0.5 rounded font-bold">!</span>}
                           {task.recurrenceType === 'completion' && <span className="text-[8px] bg-black/20 px-0.5 rounded">🔄</span>}
                           {task.recurrenceType === 'fixed' && <span className="text-[8px] bg-black/20 px-0.5 rounded font-mono">↻</span>}
