@@ -54,6 +54,7 @@ export default function Header({
   const normalizedRole = String(userRole || currentProfile?.role || '').toLowerCase().trim();
   const isAdmin = normalizedRole === 'admin';
   const canCreateTasks = isAdmin || Boolean(currentProfile?.canCreateTasks);
+  const hasTurnoverViewAccess = isAdmin || Boolean(currentProfile?.turnoverViewAccess);
   const hasSupplyAccess = isAdmin || Boolean(currentProfile?.supplySheetAccess);
   const hasInventoryAccess = isAdmin || Boolean(currentProfile?.inventoryAccess);
   const hasToolsAccess = isAdmin || Boolean(currentProfile?.meetingNotesAccess) || Boolean(currentProfile?.receiptScannerAccess);
@@ -62,7 +63,7 @@ export default function Header({
   const showInventoryBtn = hasInventoryAccess && !hideInventoryBtn;
   const showToolsBtn = hasToolsAccess && !hideToolsBtn;
 
-  const isUtilityView = currentView === 'inventory' || currentView === 'tools';
+  const isUtilityView = currentView === 'inventory' || currentView === 'tools' || currentView === 'turnover';
 
   return (
     <>
@@ -99,6 +100,21 @@ export default function Header({
             >
               <span>📦</span>
               <span>{currentView === 'inventory' ? '← Task Board' : 'Inventory'}</span>
+            </button>
+          )}
+
+          {hasTurnoverViewAccess && (
+            <button
+              onClick={() => setCurrentView(currentView === 'turnover' ? 'list' : 'turnover')}
+              className={`px-3 py-1.5 font-bold rounded text-xs transition flex items-center gap-1.5 shrink-0 ${
+                currentView === 'turnover'
+                  ? 'bg-[#A9B1A6] text-white shadow-sm ring-1 ring-white/30'
+                  : 'bg-gray-700 hover:bg-gray-600 text-gray-200'
+              }`}
+              title="Properties & Turnovers"
+            >
+              <span>🏨</span>
+              <span>{currentView === 'turnover' ? '← Task Board' : 'Properties'}</span>
             </button>
           )}
 

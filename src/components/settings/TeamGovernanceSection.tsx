@@ -35,6 +35,7 @@ export default function TeamGovernanceSection({
   const [memberSupplyCompanies, setMemberSupplyCompanies] = useState([]);
   const [memberAllowInProgress, setMemberAllowInProgress] = useState(false);
   const [memberCanCreateTasks, setMemberCanCreateTasks] = useState(false);
+  const [memberTurnoverViewAccess, setMemberTurnoverViewAccess] = useState(false);
   const [memberMeetingNotesAccess, setMemberMeetingNotesAccess] = useState(false);
   const [memberReceiptScannerAccess, setMemberReceiptScannerAccess] = useState(false);
 
@@ -46,6 +47,7 @@ export default function TeamGovernanceSection({
     setMemberSupplyAccess(Boolean(member.supplySheetAccess));
     setMemberAllowInProgress(Boolean(member.allowInProgress || member.allow_in_progress));
     setMemberCanCreateTasks(Boolean(member.canCreateTasks || member.can_create_tasks));
+    setMemberTurnoverViewAccess(Boolean(member.turnoverViewAccess || member.turnover_view_access));
     setMemberMeetingNotesAccess(Boolean(member.meetingNotesAccess || member.meeting_notes_access));
     setMemberReceiptScannerAccess(Boolean(member.receiptScannerAccess || member.receipt_scanner_access));
     const rawComps = member.supplySheetCompanies || [];
@@ -59,6 +61,7 @@ export default function TeamGovernanceSection({
     setMemberSupplyAccess(false);
     setMemberAllowInProgress(false);
     setMemberCanCreateTasks(false);
+    setMemberTurnoverViewAccess(false);
     setMemberMeetingNotesAccess(false);
     setMemberReceiptScannerAccess(false);
     setMemberSupplyCompanies([]);
@@ -103,6 +106,7 @@ export default function TeamGovernanceSection({
         color: memberColor,
         allowInProgress: memberAllowInProgress,
         canCreateTasks: memberCanCreateTasks,
+        turnoverViewAccess: memberTurnoverViewAccess,
         meetingNotesAccess: memberMeetingNotesAccess,
         receiptScannerAccess: memberReceiptScannerAccess,
         inventoryAccess: memberInventoryAccess,
@@ -146,6 +150,7 @@ export default function TeamGovernanceSection({
           supplySheetCompanies: p.supply_sheet_companies || [],
           allowInProgress: Boolean(p.allow_in_progress),
           canCreateTasks: Boolean(p.can_create_tasks),
+          turnoverViewAccess: Boolean(p.turnover_view_access),
           meetingNotesAccess: Boolean(p.meeting_notes_access),
           receiptScannerAccess: Boolean(p.receipt_scanner_access)
         })));
@@ -191,6 +196,11 @@ export default function TeamGovernanceSection({
                     {member.canCreateTasks && (
                       <span className="text-[9px] font-bold bg-lime-100 text-lime-900 px-1 py-0.2 rounded uppercase">
                         ➕ Task Builder
+                      </span>
+                    )}
+                    {member.turnoverViewAccess && (
+                      <span className="text-[9px] font-bold bg-teal-100 text-teal-900 px-1 py-0.2 rounded uppercase">
+                        🏨 Turnover View
                       </span>
                     )}
                     {member.allowInProgress && (
@@ -340,6 +350,16 @@ export default function TeamGovernanceSection({
               className="accent-lime-700 w-3.5 h-3.5 cursor-pointer"
             />
             <span className="font-bold">Grant Access to ➕ Employee Task Builder (One-Time & Checklist Tasks)</span>
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={memberTurnoverViewAccess}
+              onChange={(e) => setMemberTurnoverViewAccess(e.target.checked)}
+              className="accent-teal-700 w-3.5 h-3.5 cursor-pointer"
+            />
+            <span className="font-bold">Grant Access to 🏨 Properties / Turnover View</span>
           </label>
 
           <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">

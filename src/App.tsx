@@ -43,6 +43,7 @@ import ListAndCompletedViews from './components/ListAndCompletedViews';
 import InventoryDashboard from './components/InventoryDashboard';
 import SupplyRequestModal from './components/SupplyRequestModal';
 import ToolsHub from './components/ToolsHub';
+import TurnoverView from './components/TurnoverView';
 import TrashBinModal from './components/TrashBinModal';
 import MergeTasksModal from './components/MergeTasksModal';
 
@@ -114,10 +115,17 @@ export default function App() {
   const [hideInventoryBtn, setHideInventoryBtn] = useState(() => JSON.parse(localStorage.getItem('hideInventoryBtn') || 'false'));
   const [hideSupplyBtn, setHideSupplyBtn] = useState(() => JSON.parse(localStorage.getItem('hideSupplyBtn') || 'false'));
   const [hideToolsBtn, setHideToolsBtn] = useState(() => JSON.parse(localStorage.getItem('hideToolsBtn') || 'false'));
+  const [hidePropertyTasksOnBoard, setHidePropertyTasksOnBoard] = useState(() =>
+    JSON.parse(localStorage.getItem('hidePropertyTasksOnBoard') || 'false')
+  );
 
   useEffect(() => {
     localStorage.setItem('hideToolsBtn', JSON.stringify(hideToolsBtn));
   }, [hideToolsBtn]);
+
+  useEffect(() => {
+    localStorage.setItem('hidePropertyTasksOnBoard', JSON.stringify(hidePropertyTasksOnBoard));
+  }, [hidePropertyTasksOnBoard]);
 
   useEffect(() => {
     localStorage.setItem('hiddenCompanies', JSON.stringify(hiddenCompanies));
@@ -171,6 +179,7 @@ export default function App() {
           supplySheetCompanies: p.supply_sheet_companies || [],
           allowInProgress: Boolean(p.allow_in_progress),
           canCreateTasks: Boolean(p.can_create_tasks),
+          turnoverViewAccess: Boolean(p.turnover_view_access),
           meetingNotesAccess: Boolean(p.meeting_notes_access),
           receiptScannerAccess: Boolean(p.receipt_scanner_access)
         }));
@@ -200,6 +209,7 @@ export default function App() {
             supplySheetCompanies: myProfile.supply_sheet_companies || [],
             allowInProgress: Boolean(myProfile.allow_in_progress),
             canCreateTasks: Boolean(myProfile.can_create_tasks),
+            turnoverViewAccess: Boolean(myProfile.turnover_view_access),
             meetingNotesAccess: Boolean(myProfile.meeting_notes_access),
             receiptScannerAccess: Boolean(myProfile.receipt_scanner_access)
           });
@@ -1375,8 +1385,8 @@ export default function App() {
       notifyOnDeadlineChange: effectiveNotifyOnDeadlineChange,
       notifyOnTaskCreated: effectiveNotifyOnTaskCreated,
       isLongTerm: effectiveLongTerm,
-      propertyName: effectiveRequireAiQc ? propertyName : '',
-      unitName: effectiveRequireAiQc ? unitName : '',
+      propertyName: propertyName || '',
+      unitName: propertyName ? (unitName || '') : '',
       requireAiQc: effectiveRequireAiQc,
       aiQcStatus: effectiveRequireAiQc ? 'pending' : 'none',
       aiQcResults: {},
@@ -1533,8 +1543,8 @@ export default function App() {
       rescheduledDates: selectedTask.rescheduledDates || {},
       requireChecklist,
       checklist: validChecklist,
-      propertyName: requireAiQc ? propertyName : '',
-      unitName: requireAiQc ? unitName : '',
+      propertyName: propertyName || '',
+      unitName: propertyName ? (unitName || '') : '',
       requireAiQc,
       aiQcStatus: requireAiQc ? (selectedTask.aiQcStatus && selectedTask.aiQcStatus !== 'none' ? selectedTask.aiQcStatus : 'pending') : 'none',
       requiresPhoto,
@@ -2645,6 +2655,8 @@ export default function App() {
     
     if (hiddenCompanies.includes(t.company)) return false;
 
+    if (hidePropertyTasksOnBoard && t.propertyName && String(t.propertyName).trim()) return false;
+
     const isAssigneeMatch = userRole === 'admin' 
       ? (t.assignees.length === 0 || t.assignees.some(a => activeEmployeeFilters.includes(a) && !hiddenMembers.includes(a)))
       : t.assignees.includes(currentUserName);
@@ -2755,7 +2767,7 @@ export default function App() {
         />
 
         {/* TEAM MEMBER & COMPANY FILTER BAR */}
-        {currentView !== 'inventory' && currentView !== 'tools' && (
+        {currentView !== 'inventory' && currentView !== 'tools' && currentView !== 'turnover' && (
           <FilterBar 
             currentView={currentView}
             masterCompanyList={masterCompanyList}
@@ -2773,7 +2785,7 @@ export default function App() {
         )}
 
         {/* MERGE & 30-DAY TRASH ACTION BAR */}
-        {currentView !== 'inventory' && currentView !== 'tools' && currentView !== 'create' && (
+        {currentView !== 'inventory' && currentView !== 'tools' && currentView !== 'turnover' && currentView !== 'create' && (
           <div className="flex items-center justify-end gap-2 mb-3">
             {userRole === 'admin' && (
               <button
@@ -2797,7 +2809,7 @@ export default function App() {
         )}
 
         {/* ADMIN-ONLY TODAY'S QUICK VIEW STRIP */}
-        {userRole === 'admin' && currentView !== 'inventory' && currentView !== 'tools' && currentView !== 'create' && (() => {
+        {userRole === 'admin' && currentView !== 'inventory' && currentView !== 'tools' && currentView !== 'turnover' && currentView !== 'create' && (() => {
           const todayStr = formatDateKey(new Date());
           const todayDayName = daysOfWeek[new Date().getDay()];
           const todaysTasks = visibleTasks.filter(t =>
@@ -2844,7 +2856,7 @@ export default function App() {
         })()}
 
         {/* GLOBAL PENDING REQUESTS BANNER */}
-        {currentView !== 'inventory' && currentView !== 'tools' && (() => {
+        {currentView !== 'inventory' && currentView !== 'tools' && currentView !== 'turnover' && (() => {
           const managedCompanies = (companiesData || [])
             .filter(c => c.inventory_manager === currentUserName)
             .map(c => c.name);
@@ -2873,7 +2885,7 @@ export default function App() {
         })()}
 
         {/* CONDITIONAL DASHBOARD TRAYS */}
-        {currentView !== 'inventory' && currentView !== 'tools' && (
+        {currentView !== 'inventory' && currentView !== 'tools' && currentView !== 'turnover' && (
           <DashboardTrays 
             userRole={userRole}
             currentUserName={currentUserName}
@@ -3020,6 +3032,23 @@ export default function App() {
             userRole={userRole} 
             dispatchNotification={dispatchNotification}
             onRequestsUpdated={fetchGlobalRequests}
+          />
+        )}
+
+        {/* PROPERTIES / TURNOVER VIEW */}
+        {currentView === 'turnover' && (
+          <TurnoverView
+            activeTasks={activeTasks}
+            userRole={userRole}
+            currentUserName={currentUserName}
+            handleOpenModal={handleOpenModal}
+            renderPriorityPill={renderPriorityPill}
+            getMemberConfig={getMemberConfig}
+            isTaskPastDue={isTaskPastDue}
+            formatDateKey={formatDateKey}
+            currentDate={currentDate}
+            hidePropertyTasksOnBoard={hidePropertyTasksOnBoard}
+            setHidePropertyTasksOnBoard={setHidePropertyTasksOnBoard}
           />
         )}
 

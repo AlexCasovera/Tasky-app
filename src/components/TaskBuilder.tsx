@@ -66,9 +66,9 @@ export default function TaskBuilder({
   };
 
   useEffect(() => {
+    fetchPropertiesAndUnits();
     if (isAdmin) {
       fetchTemplates();
-      fetchPropertiesAndUnits();
     } else {
       // Enforce employee constraints & default all admin notifications ON
       if (typeof setRecurrenceType === 'function') setRecurrenceType('once');
@@ -522,6 +522,46 @@ export default function TaskBuilder({
                 <option value="High">High (Red)</option>
                 <option value="Standard">Standard (Green)</option>
               </select>
+            </div>
+          </div>
+
+          {/* PROPERTY & UNIT TAG (OPTIONAL — DEFAULTS TO NONE) */}
+          <div className="bg-teal-50/60 p-3 rounded-lg border border-teal-200 flex flex-col gap-2">
+            <span className="text-xs font-bold text-teal-950">🏨 Property & Unit Tag (Optional)</span>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Property</label>
+                <select
+                  value={propertyName || ''}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (typeof setPropertyName === 'function') setPropertyName(val);
+                    if (typeof setUnitName === 'function') setUnitName('');
+                  }}
+                  className="w-full p-1.5 border border-teal-300 rounded bg-white text-xs font-semibold"
+                >
+                  <option value="">None (Not property-related)</option>
+                  {properties.map(p => (
+                    <option key={p.id} value={p.name}>{p.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Area / Unit</label>
+                <select
+                  value={unitName || ''}
+                  disabled={!propertyName}
+                  onChange={(e) => typeof setUnitName === 'function' && setUnitName(e.target.value)}
+                  className="w-full p-1.5 border border-teal-300 rounded bg-white text-xs font-semibold disabled:opacity-50"
+                >
+                  <option value="">{propertyName ? `${propertyName} (Whole Property)` : 'Select a property first...'}</option>
+                  {filteredUnitsForSelectedProp.map(u => (
+                    <option key={u.id} value={u.unit_name}>
+                      {u.unit_name}{formatUnitTags(u)}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
           </div>
 
