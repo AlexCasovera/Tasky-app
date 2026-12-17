@@ -55,21 +55,22 @@ export default function TurnoverView({
     fetchStructure();
   }, []);
 
+ const isAdmin = String(userRole || '').toLowerCase().trim() === 'admin';
+
   const propertyTasks = useMemo(() => {
     return (activeTasks || []).filter(t => {
       if (!t.propertyName || !String(t.propertyName).trim()) return false;
       if (!showCompleted && t.status === 'completed') return false;
+
+      // Employees only see property tasks assigned to them
+      if (!isAdmin) {
+        const assignees = Array.isArray(t.assignees) ? t.assignees : [];
+        if (!assignees.includes(currentUserName)) return false;
+      }
+
       return true;
     });
-  }, [activeTasks, showCompleted]);
-
-  const togglePropertyVisibility = (propName) => {
-    setHiddenProperties(prev =>
-      prev.includes(propName)
-        ? prev.filter(p => p !== propName)
-        : [...prev, propName]
-    );
-  };
+  }, [activeTasks, showCompleted, isAdmin, currentUserName]);
 
   const visibleProperties = properties.filter(p => !hiddenProperties.includes(p.name));
 
