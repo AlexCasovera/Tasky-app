@@ -5,6 +5,8 @@ import { supabase } from '../supabaseClient';
 import { API_BASE_URL, mapToDb, timeToDecimal, decimalToTimeString, formatTimeLabel } from '../utils';
 import ReceiptScannerTool from './ReceiptScannerTool';
 
+const CLOUDFLARE_WORKER_URL = 'https://tasky-api.alejandro30425.workers.dev';
+
 const formatSeconds = (sec) => {
   const s = Math.max(0, Math.floor(sec || 0));
   const hrs = Math.floor(s / 3600);
@@ -659,19 +661,36 @@ export default function ToolsHub({
     setIsUploadingAudio(true);
 
     const ext = (file.name?.split('.').pop() || 'webm').toLowerCase();
-    const storagePath = `meeting-audio/mtg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}.${ext}`;
+    const contentType = file.type || (ext === 'm4a' ? 'audio/mp4' : 'audio/webm');
+    const safeFileName = `mtg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}.${ext}`;
     const snapTitle = meetingTitleInput.trim();
     const snapCreator = currentUserName || 'Team Member';
 
     try {
-      const { error: upErr } = await supabase.storage
-        .from('task-proofs')
-        .upload(storagePath, file, { contentType: file.type || 'audio/webm' });
+      // Upload directly to Cloudflare R2 temporary pass-through bucket (bypasses Supabase 50 MB limit)
+      const uploadRes = await fetch(
+        `${CLOUDFLARE_WORKER_URL}/upload-temp-audio?name=${encodeURIComponent(safeFileName)}&type=${encodeURIComponent(contentType)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': contentType },
+          body: file
+        }
+      );
 
-      if (upErr) throw new Error(`Audio upload failed: ${upErr.message}`);
+      const uploadText = await uploadRes.text();
+      let uploadData;
+      try {
+        uploadData = JSON.parse(uploadText);
+      } catch {
+        throw new Error(`Audio upload failed (HTTP ${uploadRes.status})`);
+      }
 
-      const { data: pubData } = supabase.storage.from('task-proofs').getPublicUrl(storagePath);
-      const audioUrl = pubData?.publicUrl;
+      if (!uploadRes.ok || !uploadData.audioUrl || !uploadData.key) {
+        throw new Error(`Audio upload failed: ${uploadData.error || 'Unknown R2 upload error'}`);
+      }
+
+      const audioUrl = uploadData.audioUrl;
+      const storagePath = uploadData.key;
 
       const draftTitle =
         snapTitle ||
@@ -711,7 +730,7 @@ export default function ToolsHub({
         meetingId: savedRecord.id,
         createdBy: snapCreator,
         audioUrl,
-        mimeType: file.type || 'audio/webm',
+        mimeType: contentType,
         storagePath,
         meetingTitle: snapTitle,
         teamMembers: teamMembers.map(m => m.name),
@@ -995,7 +1014,15 @@ export default function ToolsHub({
     if (!isMeetingOwner(meeting)) return;
     if (!window.confirm(`Delete meeting notes "${meeting.title}"?`)) return;
     if (meeting.storage_path) {
-      supabase.storage.from('task-proofs').remove([meeting.storage_path]).catch(() => {});
+      if (meeting.storage_path.startsWith('temp-meetings/')) {
+        fetch(`${CLOUDFLARE_WORKER_URL}/delete-temp-audio`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: meeting.storage_path })
+        }).catch(() => {});
+      } else {
+        supabase.storage.from('task-proofs').remove([meeting.storage_path]).catch(() => {});
+      }
     }
     await supabase.from('meeting_notes').delete().eq('id', meeting.id);
     const remaining = meetings.filter(m => m.id !== meeting.id);

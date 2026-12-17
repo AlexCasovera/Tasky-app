@@ -567,8 +567,16 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
         method: 'DELETE'
       }).catch(() => {});
     }
-    if (succeeded && supabase && storagePath) {
-      supabase.storage.from('task-proofs').remove([storagePath]).catch(() => {});
+    if (succeeded && storagePath) {
+      if (storagePath.startsWith('temp-meetings/')) {
+        fetch('https://tasky-api.alejandro30425.workers.dev/delete-temp-audio', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: storagePath })
+        }).catch(() => {});
+      } else if (supabase) {
+        supabase.storage.from('task-proofs').remove([storagePath]).catch(() => {});
+      }
     }
   }
 }
