@@ -19,8 +19,8 @@ const PAID_MEETING_MODELS = [
   'gemini-4-hydrogen'
 ];
 
-// Retry pauses (ms) on the FREE key before escalating to Paid
-const FREE_TIER_RETRY_DELAYS_MS = [0, 15000, 30000];
+// Fail over fast on the FREE key instead of sleeping 45s before escalating to Paid
+const FREE_TIER_RETRY_DELAYS_MS = [0];
 
 const VAPID_PUBLIC_KEY =
   process.env.VAPID_PUBLIC_KEY ||
@@ -38,7 +38,9 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function discoverAvailableModels(apiKey, preferPro = true) {
   try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`, {
+      signal: AbortSignal.timeout(10000)
+    });
     if (!res.ok) return [];
     const json = await res.json();
     const candidates = (json.models || [])
@@ -160,7 +162,8 @@ async function uploadToGeminiFilesApi(audioBuffer, mimeType, displayName, gemini
         'X-Goog-Upload-Header-Content-Type': mimeType,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ file: { display_name: displayName } })
+      body: JSON.stringify({ file: { display_name: displayName } }),
+      signal: AbortSignal.timeout(15000)
     }
   );
 
@@ -176,7 +179,8 @@ async function uploadToGeminiFilesApi(audioBuffer, mimeType, displayName, gemini
       'X-Goog-Upload-Offset': '0',
       'X-Goog-Upload-Command': 'upload, finalize'
     },
-    body: audioBuffer
+    body: audioBuffer,
+    signal: AbortSignal.timeout(45000)
   });
 
   const uploadJson = await uploadRes.json();
@@ -188,7 +192,8 @@ async function uploadToGeminiFilesApi(audioBuffer, mimeType, displayName, gemini
   for (let i = 0; i < 30 && fileMeta.state === 'PROCESSING'; i++) {
     await sleep(1500);
     const pollRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/${fileMeta.name}?key=${geminiKey}`
+      `https://generativelanguage.googleapis.com/v1beta/${fileMeta.name}?key=${geminiKey}`,
+      { signal: AbortSignal.timeout(10000) }
     );
     if (pollRes.ok) {
       fileMeta = await pollRes.json();
@@ -245,7 +250,9 @@ export default async function handler(req, res) {
 
   const {
     meetingId = '',
+    userId = '',
     createdBy = '',
+    durationSeconds = 0,
     audioUrl = '',
     existingTranscript = '',
     reanalyzeTranscript = false,
@@ -264,18 +271,45 @@ export default async function handler(req, res) {
   let uploadedGeminiFile = null;
   let activeKeyUsed = keyPlans[0].key;
   let succeeded = false;
+  let activeMeetingId = meetingId;
+
+  if (!activeMeetingId && supabase && !reanalyzeTranscript) {
+    activeMeetingId = `mtg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+    const draftTitle =
+      meetingTitle.trim() ||
+      `Voice Memo (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`;
+
+    console.log('[meeting-notes] inserting row:', activeMeetingId);
+    const { error: insertErr } = await supabase.from('meeting_notes').insert({
+      id: activeMeetingId,
+      user_id: userId || null,
+      shared_with: [],
+      title: draftTitle,
+      created_by: createdBy || 'Team Member',
+      duration_seconds: Number(durationSeconds) || 0,
+      status: 'processing',
+      summary: '⏳ Gemini is transcribing and summarizing this Voice Memo in the background...',
+      action_items: [],
+      transcript: '',
+      audio_url: audioUrl,
+      storage_path: storagePath
+    });
+    if (insertErr) console.error('[meeting-notes] insert error:', insertErr.message);
+  }
 
   try {
     let rawBuffer = null;
     let cleanMime = 'audio/webm';
 
     if (!reanalyzeTranscript && audioUrl) {
-      const audioRes = await fetch(audioUrl);
+      console.log('[meeting-notes] fetching audioUrl:', audioUrl);
+      const audioRes = await fetch(audioUrl, { signal: AbortSignal.timeout(15000) });
       if (!audioRes.ok) {
         throw new Error(`Could not fetch uploaded audio (${audioRes.status}).`);
       }
       rawBuffer = Buffer.from(await audioRes.arrayBuffer());
       cleanMime = (mimeType || audioRes.headers.get('content-type') || 'audio/webm').split(';')[0].trim();
+      console.log('[meeting-notes] fetched bytes:', rawBuffer.byteLength, 'mime:', cleanMime);
     }
 
     const memberListStr = teamMembers.length > 0 ? teamMembers.join(', ') : 'None provided';
@@ -331,6 +365,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
           text: `FULL MEETING TRANSCRIPT TO ANALYZE:\n\n${existingTranscript}`
         };
       } else if (rawBuffer.byteLength > 2 * 1024 * 1024) {
+        console.log(`[meeting-notes] uploading to Gemini Files API (${plan.tierLabel})...`);
         uploadedGeminiFile = await uploadToGeminiFilesApi(
           rawBuffer,
           cleanMime,
@@ -408,12 +443,14 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
 
         for (const model of plan.models) {
           try {
+            console.log(`[meeting-notes] trying ${model} (${plan.tierLabel})`);
             const apiRes = await fetch(
               `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
               {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(requestBody)
+                body: JSON.stringify(requestBody),
+                signal: AbortSignal.timeout(35000)
               }
             );
 
@@ -424,15 +461,18 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
                 ? `paid • ${freeEscalationReason}`
                 : plan.tierLabel;
               modelUsed = `${model} (${suffix})`;
+              console.log(`[meeting-notes] success with ${modelUsed}`);
               break;
             }
             if (apiRes.status === 404) sawNotFound = true;
             lastError = `${model} HTTP ${apiRes.status}: ${json.error?.message || 'failed'}`;
+            console.warn('[meeting-notes] model failed:', lastError);
             if (plan.tierLabel === 'free') {
               freeEscalationReason = `free ${apiRes.status}`;
             }
           } catch (err) {
             lastError = `${model} network error: ${err.message}`;
+            console.warn('[meeting-notes] model error:', lastError);
             if (plan.tierLabel === 'free') {
               freeEscalationReason = 'free timeout';
             }
@@ -444,12 +484,14 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
           for (const model of discovered) {
             if (plan.models.includes(model)) continue;
             try {
+              console.log(`[meeting-notes] trying discovered ${model} (${plan.tierLabel})`);
               const apiRes = await fetch(
                 `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
                 {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(requestBody)
+                  body: JSON.stringify(requestBody),
+                  signal: AbortSignal.timeout(35000)
                 }
               );
 
@@ -457,10 +499,11 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
               if (apiRes.ok) {
                 geminiData = json;
                 modelUsed = `${model} (${plan.tierLabel})`;
+                console.log(`[meeting-notes] success with discovered ${modelUsed}`);
                 break;
               }
-            } catch {
-              // continue
+            } catch (err) {
+              console.warn(`[meeting-notes] discovered ${model} error:`, err.message);
             }
           }
         }
@@ -506,7 +549,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
       model_used: modelUsed
     }));
 
-    if (supabase && meetingId) {
+    if (supabase && activeMeetingId) {
       await supabase
         .from('meeting_notes')
         .update({
@@ -518,7 +561,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
           audio_url: null,
           storage_path: null
         })
-        .eq('id', meetingId);
+        .eq('id', activeMeetingId);
     }
 
     succeeded = true;
@@ -536,16 +579,16 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
       modelUsed
     });
   } catch (err) {
-    console.error('Meeting Notes API Error:', err);
+    console.error('[meeting-notes] API Error:', err);
 
-    if (supabase && meetingId && !reanalyzeTranscript) {
+    if (supabase && activeMeetingId && !reanalyzeTranscript) {
       await supabase
         .from('meeting_notes')
         .update({
           status: 'failed',
           summary: `⚠️ Processing error: ${err.message}`
         })
-        .eq('id', meetingId)
+        .eq('id', activeMeetingId)
         .catch(() => {});
     }
 
