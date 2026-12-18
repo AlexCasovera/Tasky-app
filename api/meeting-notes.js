@@ -19,8 +19,8 @@ const PAID_MEETING_MODELS = [
   'gemini-4-hydrogen'
 ];
 
-// Fail over fast on the FREE key instead of sleeping 45s before escalating to Paid
-const FREE_TIER_RETRY_DELAYS_MS = [0];
+// Retry pauses (ms) on the FREE key before escalating to Paid
+const FREE_TIER_RETRY_DELAYS_MS = [0, 15000, 30000];
 
 const VAPID_PUBLIC_KEY =
   process.env.VAPID_PUBLIC_KEY ||
@@ -91,16 +91,19 @@ async function notifyMeetingReady(supabase, targetName, meetingTitle, actionCoun
     ? `⚠️ Meeting Notes Failed ("${meetingTitle}"): ${errorMsg}. Open Tools → Meeting Note Taker to retry.`
     : `🎙️ Meeting Notes Ready: "${meetingTitle}" (${actionCount} action item${actionCount === 1 ? '' : 's'} extracted)`;
 
-  await supabase
-    .from('notifications')
-    .insert({
-      text: bellText,
-      type: isError ? 'deadline' : 'new_task',
-      target_type: 'userName',
-      target_value: targetName,
-      read: false
-    })
-    .catch(() => {});
+  try {
+    await supabase
+      .from('notifications')
+      .insert({
+        text: bellText,
+        type: isError ? 'deadline' : 'new_task',
+        target_type: 'userName',
+        target_value: targetName,
+        read: false
+      });
+  } catch {
+    // ignore notification insert errors
+  }
 
   const { data: profile } = await supabase
     .from('profiles')
@@ -582,14 +585,17 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
     console.error('[meeting-notes] API Error:', err);
 
     if (supabase && activeMeetingId && !reanalyzeTranscript) {
-      await supabase
-        .from('meeting_notes')
-        .update({
-          status: 'failed',
-          summary: `⚠️ Processing error: ${err.message}`
-        })
-        .eq('id', activeMeetingId)
-        .catch(() => {});
+      try {
+        await supabase
+          .from('meeting_notes')
+          .update({
+            status: 'failed',
+            summary: `⚠️ Processing error: ${err.message}`
+          })
+          .eq('id', activeMeetingId);
+      } catch {
+        // ignore update errors
+      }
     }
 
     if (createdBy && !reanalyzeTranscript) {
