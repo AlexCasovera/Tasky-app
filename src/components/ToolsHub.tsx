@@ -618,6 +618,7 @@ export default function ToolsHub({
           summary: data.summary || '',
           action_items: data.actionItems || [],
           transcript: data.transcript || '',
+          model_used: data.modelUsed || '',
           audio_url: null,
           storage_path: null
         };
@@ -784,9 +785,11 @@ export default function ToolsHub({
       return alert('No transcript is available on this meeting to re-analyze.');
     }
 
-    const existingModel = Array.isArray(mtg.action_items)
-      ? mtg.action_items.find(a => a?.model_used)?.model_used || ''
-      : '';
+    const existingModel =
+      mtg.model_used ||
+      (Array.isArray(mtg.action_items)
+        ? mtg.action_items.find(a => a?.model_used)?.model_used || ''
+        : '');
 
     const isAlreadyTopTier =
       existingModel.includes('gemini-4-hydrogen') || existingModel.includes('gemini-4-carbon');
@@ -840,7 +843,8 @@ export default function ToolsHub({
       const updatedFields = {
         summary: data.summary || '',
         action_items: data.actionItems || [],
-        transcript: data.transcript || mtg.transcript
+        transcript: data.transcript || mtg.transcript,
+        model_used: data.modelUsed || mtg.model_used || ''
       };
 
       await supabase
@@ -1035,9 +1039,10 @@ export default function ToolsHub({
   const selectedCount = editableItems.filter(i => i.selected && !i.created && i.title.trim()).length;
 
   const selectedMeetingModel = selectedMeeting
-    ? (Array.isArray(selectedMeeting.action_items)
-        ? selectedMeeting.action_items.find(a => a?.model_used)?.model_used || ''
-        : '')
+    ? (selectedMeeting.model_used ||
+        (Array.isArray(selectedMeeting.action_items)
+          ? selectedMeeting.action_items.find(a => a?.model_used)?.model_used || ''
+          : ''))
     : '';
 
   const parsedTranscriptTurns = selectedMeeting

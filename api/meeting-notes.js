@@ -561,6 +561,7 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
           summary: finalSummary,
           action_items: formattedActions,
           transcript: finalTranscript,
+          model_used: modelUsed,
           audio_url: null,
           storage_path: null
         })
