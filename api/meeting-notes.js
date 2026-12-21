@@ -3,6 +3,8 @@ import { createClient } from '@supabase/supabase-js';
 import webpush from 'web-push';
 
 export const maxDuration = 300;
+const TOTAL_BUDGET_MS = 270000; // Leave 30s buffer before Vercel's 300s hard timeout
+const PER_MODEL_MAX_TIMEOUT_MS = 90000; // Up to 90s per model for longer recordings
 
 // Highest free tier first -> lighter free fallbacks
 const FREE_MEETING_MODELS = [
@@ -166,7 +168,7 @@ async function uploadToGeminiFilesApi(audioBuffer, mimeType, displayName, gemini
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ file: { display_name: displayName } }),
-      signal: AbortSignal.timeout(15000)
+      signal: AbortSignal.timeout(20000)
     }
   );
 
@@ -183,7 +185,7 @@ async function uploadToGeminiFilesApi(audioBuffer, mimeType, displayName, gemini
       'X-Goog-Upload-Command': 'upload, finalize'
     },
     body: audioBuffer,
-    signal: AbortSignal.timeout(45000)
+    signal: AbortSignal.timeout(60000)
   });
 
   const uploadJson = await uploadRes.json();
@@ -217,6 +219,8 @@ export default async function handler(req, res) {
 
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
 
   const freeKey = process.env.GEMINI_FREE_API_KEY;
   const paidKey = process.env.GEMINI_API_KEY;
@@ -306,7 +310,7 @@ export default async function handler(req, res) {
 
     if (!reanalyzeTranscript && audioUrl) {
       console.log('[meeting-notes] fetching audioUrl:', audioUrl);
-      const audioRes = await fetch(audioUrl, { signal: AbortSignal.timeout(15000) });
+      const audioRes = await fetch(audioUrl, { signal: AbortSignal.timeout(30000) });
       if (!audioRes.ok) {
         throw new Error(`Could not fetch uploaded audio (${audioRes.status}).`);
       }
@@ -358,6 +362,11 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
     let freeEscalationReason = '';
 
     for (const plan of keyPlans) {
+      if (deadline - Date.now() < 20000) {
+        console.warn(`[meeting-notes] skipping ${plan.tierLabel} tier — low remaining time budget`);
+        break;
+      }
+
       const currentKey = plan.key;
       activeKeyUsed = currentKey;
       uploadedGeminiFile = null;
@@ -438,22 +447,35 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
 
       for (let attempt = 0; attempt < plan.retryDelays.length; attempt++) {
         const waitMs = plan.retryDelays[attempt];
+        const remainingBeforeWait = deadline - Date.now();
+
         if (waitMs > 0) {
+          if (remainingBeforeWait < waitMs + 30000) {
+            console.warn(`[meeting-notes] skipping ${waitMs}ms retry sleep to preserve time budget`);
+            break;
+          }
           await sleep(waitMs);
         }
 
         let sawNotFound = false;
 
         for (const model of plan.models) {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs < 15000) {
+            console.warn('[meeting-notes] time budget nearly exhausted, stopping model loop');
+            break;
+          }
+          const requestTimeoutMs = Math.min(PER_MODEL_MAX_TIMEOUT_MS, remainingMs - 10000);
+
           try {
-            console.log(`[meeting-notes] trying ${model} (${plan.tierLabel})`);
+            console.log(`[meeting-notes] trying ${model} (${plan.tierLabel}, timeout ${Math.round(requestTimeoutMs / 1000)}s)`);
             const apiRes = await fetch(
               `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
               {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(requestBody),
-                signal: AbortSignal.timeout(35000)
+                signal: AbortSignal.timeout(requestTimeoutMs)
               }
             );
 
@@ -482,19 +504,23 @@ Never put the speaker's name on a separate line from their dialogue. Use Known T
           }
         }
 
-        if (!geminiData && sawNotFound && attempt === 0) {
+        if (!geminiData && sawNotFound && attempt === 0 && deadline - Date.now() > 25000) {
           const discovered = await discoverAvailableModels(currentKey, true);
           for (const model of discovered) {
             if (plan.models.includes(model)) continue;
+            const remainingMs = deadline - Date.now();
+            if (remainingMs < 15000) break;
+            const requestTimeoutMs = Math.min(PER_MODEL_MAX_TIMEOUT_MS, remainingMs - 10000);
+
             try {
-              console.log(`[meeting-notes] trying discovered ${model} (${plan.tierLabel})`);
+              console.log(`[meeting-notes] trying discovered ${model} (${plan.tierLabel}, timeout ${Math.round(requestTimeoutMs / 1000)}s)`);
               const apiRes = await fetch(
                 `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${currentKey}`,
                 {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify(requestBody),
-                  signal: AbortSignal.timeout(35000)
+                  signal: AbortSignal.timeout(requestTimeoutMs)
                 }
               );
 
