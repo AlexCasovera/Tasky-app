@@ -144,6 +144,27 @@ export default function ToolsHub({
     return Boolean(currentUserId && sharedArr.some(id => String(id) === String(currentUserId)));
   };
 
+  const isUnreadShared = (row) => {
+    if (!row || !currentUserId) return false;
+    const unreadArr = Array.isArray(row.unread_shared_with) ? row.unread_shared_with : [];
+    return unreadArr.some(id => String(id) === String(currentUserId));
+  };
+
+  const handleMarkMeetingRead = async (mtg) => {
+    if (!mtg || !isUnreadShared(mtg)) return;
+    const currentUnread = Array.isArray(mtg.unread_shared_with) ? mtg.unread_shared_with : [];
+    const updatedUnread = currentUnread.filter(id => String(id) !== String(currentUserId));
+
+    setMeetings(prev =>
+      prev.map(m => (m.id === mtg.id ? { ...m, unread_shared_with: updatedUnread } : m))
+    );
+
+    await supabase
+      .from('meeting_notes')
+      .update({ unread_shared_with: updatedUnread })
+      .eq('id', mtg.id);
+  };
+
   const fetchMeetings = async () => {
     if (!currentUserId && !currentUserName) {
       setMeetings([]);
@@ -263,19 +284,28 @@ export default function ToolsHub({
     const todayStr = formatDateKey(new Date());
 
     setEditableItems(
-      rawItems.map((item, idx) => ({
-        id: item.id || `act-${idx}`,
-        selected: !item.created,
-        created: Boolean(item.created),
-        title: item.title || '',
-        description: item.description || '',
-        assignee: item.assignee || item.suggested_assignee || '',
-        company: item.company || item.suggested_company || defaultComp,
-        priority: item.priority === 'High' ? 'High' : 'Standard',
-        date: item.date || item.suggested_date || todayStr,
-        time: item.time || item.suggested_time || '',
-        model_used: item.model_used || ''
-      }))
+      rawItems.map((item, idx) => {
+        const initialAssignees = Array.isArray(item.assignees)
+          ? item.assignees.filter(Boolean)
+          : (item.assignee || item.suggested_assignee)
+          ? [item.assignee || item.suggested_assignee]
+          : [];
+
+        return {
+          id: item.id || `act-${idx}`,
+          selected: !item.created,
+          created: Boolean(item.created),
+          title: item.title || '',
+          description: item.description || '',
+          assignee: initialAssignees[0] || '',
+          assignees: initialAssignees,
+          company: item.company || item.suggested_company || defaultComp,
+          priority: item.priority === 'High' ? 'High' : 'Standard',
+          date: item.date || item.suggested_date || todayStr,
+          time: item.time || item.suggested_time || '',
+          model_used: item.model_used || ''
+        };
+      })
     );
     setDetailTab('summary');
     setTranscriptSearch('');
@@ -297,15 +327,26 @@ export default function ToolsHub({
     setIsUpdatingShare(true);
     try {
       const updatedShared = [...currentShared, shareTargetId];
+      const currentUnread = Array.isArray(selectedMeeting.unread_shared_with)
+        ? selectedMeeting.unread_shared_with
+        : [];
+      const updatedUnread = currentUnread.includes(shareTargetId)
+        ? currentUnread
+        : [...currentUnread, shareTargetId];
+
       const { error } = await supabase
         .from('meeting_notes')
-        .update({ shared_with: updatedShared })
+        .update({ shared_with: updatedShared, unread_shared_with: updatedUnread })
         .eq('id', selectedMeeting.id);
 
       if (error) throw error;
 
       setMeetings(prev =>
-        prev.map(m => (m.id === selectedMeeting.id ? { ...m, shared_with: updatedShared } : m))
+        prev.map(m =>
+          m.id === selectedMeeting.id
+            ? { ...m, shared_with: updatedShared, unread_shared_with: updatedUnread }
+            : m
+        )
       );
       setShareTargetId('');
 
@@ -333,18 +374,26 @@ export default function ToolsHub({
 
     const currentShared = Array.isArray(selectedMeeting.shared_with) ? selectedMeeting.shared_with : [];
     const updatedShared = currentShared.filter(id => String(id) !== String(memberIdToRemove));
+    const currentUnread = Array.isArray(selectedMeeting.unread_shared_with)
+      ? selectedMeeting.unread_shared_with
+      : [];
+    const updatedUnread = currentUnread.filter(id => String(id) !== String(memberIdToRemove));
 
     setIsUpdatingShare(true);
     try {
       const { error } = await supabase
         .from('meeting_notes')
-        .update({ shared_with: updatedShared })
+        .update({ shared_with: updatedShared, unread_shared_with: updatedUnread })
         .eq('id', selectedMeeting.id);
 
       if (error) throw error;
 
       setMeetings(prev =>
-        prev.map(m => (m.id === selectedMeeting.id ? { ...m, shared_with: updatedShared } : m))
+        prev.map(m =>
+          m.id === selectedMeeting.id
+            ? { ...m, shared_with: updatedShared, unread_shared_with: updatedUnread }
+            : m
+        )
       );
     } catch (err) {
       alert(`Could not remove access: ${err.message}`);
@@ -701,6 +750,7 @@ export default function ToolsHub({
         id: `mtg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
         user_id: currentUserId || undefined,
         shared_with: [],
+        unread_shared_with: [],
         title: draftTitle,
         created_by: snapCreator,
         duration_seconds: durationSec,
@@ -866,6 +916,29 @@ export default function ToolsHub({
     setEditableItems(prev => prev.map(item => (item.id === id ? { ...item, [field]: value } : item)));
   };
 
+  const handleAddItemAssignee = (itemId, memberName) => {
+    if (!memberName) return;
+    setEditableItems(prev =>
+      prev.map(item => {
+        if (item.id !== itemId) return item;
+        const existing = Array.isArray(item.assignees) ? item.assignees : [];
+        if (existing.includes(memberName)) return item;
+        const next = [...existing, memberName];
+        return { ...item, assignees: next, assignee: next[0] || '' };
+      })
+    );
+  };
+
+  const handleRemoveItemAssignee = (itemId, memberName) => {
+    setEditableItems(prev =>
+      prev.map(item => {
+        if (item.id !== itemId) return item;
+        const next = (item.assignees || []).filter(n => n !== memberName);
+        return { ...item, assignees: next, assignee: next[0] || '' };
+      })
+    );
+  };
+
   const handleAddManualActionItem = () => {
     setEditableItems(prev => [
       ...prev,
@@ -876,6 +949,7 @@ export default function ToolsHub({
         title: '',
         description: '',
         assignee: '',
+        assignees: [],
         company: masterCompanyList[0] || '',
         priority: 'Standard',
         date: formatDateKey(new Date()),
@@ -901,7 +975,9 @@ export default function ToolsHub({
       const newTaskObjects = [];
 
       for (const item of toCreate) {
-        const assigneesArr = item.assignee ? [item.assignee] : [];
+        const assigneesArr = Array.isArray(item.assignees)
+          ? item.assignees.filter(Boolean)
+          : (item.assignee ? [item.assignee] : []);
         const comp = item.company || masterCompanyList[0] || '';
 
         const cleanStartTime = (item.time || '').trim();
@@ -986,7 +1062,8 @@ export default function ToolsHub({
         id: item.id,
         title: item.title,
         description: item.description,
-        suggested_assignee: item.assignee,
+        assignees: item.assignees || [],
+        suggested_assignee: (item.assignees && item.assignees[0]) || item.assignee || '',
         suggested_company: item.company,
         priority: item.priority,
         suggested_date: item.date,
@@ -1301,6 +1378,7 @@ export default function ToolsHub({
                 meetings.map(mtg => {
                   const isSelected = mtg.id === selectedMeetingId;
                   const ownNote = isMeetingOwner(mtg);
+                  const unreadShared = isUnreadShared(mtg);
                   const sharedCount = Array.isArray(mtg.shared_with) ? mtg.shared_with.length : 0;
                   const actionsCount = Array.isArray(mtg.action_items) ? mtg.action_items.length : 0;
                   const dateLabel = mtg.created_at
@@ -1311,10 +1389,15 @@ export default function ToolsHub({
                   return (
                     <div
                       key={mtg.id}
-                      onClick={() => setSelectedMeetingId(mtg.id)}
+                      onClick={() => {
+                        setSelectedMeetingId(mtg.id);
+                        if (unreadShared) handleMarkMeetingRead(mtg);
+                      }}
                       className={`p-3 rounded-lg border cursor-pointer transition flex flex-col gap-1 ${
                         isSelected
                           ? 'bg-[#F4F3ED] border-[#5B7049] ring-1 ring-[#5B7049]/40'
+                          : unreadShared
+                          ? 'bg-emerald-50 border-emerald-500 ring-2 ring-emerald-400/60 animate-pulse'
                           : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
                       }`}
                     >
@@ -1336,8 +1419,14 @@ export default function ToolsHub({
                       </div>
 
                       {!ownNote ? (
-                        <span className="inline-block self-start text-[9px] font-bold bg-blue-50 text-blue-800 border border-blue-200 px-1.5 py-0.5 rounded">
-                          🤝 Shared by {mtg.created_by}
+                        <span
+                          className={`inline-block self-start text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+                            unreadShared
+                              ? 'bg-emerald-100 text-emerald-900 border-emerald-400'
+                              : 'bg-blue-50 text-blue-800 border-blue-200'
+                          }`}
+                        >
+                          {unreadShared ? `🟢 NEW • Shared by ${mtg.created_by}` : `🤝 Shared by ${mtg.created_by}`}
                         </span>
                       ) : sharedCount > 0 ? (
                         <span className="inline-block self-start text-[9px] font-bold bg-purple-50 text-purple-800 border border-purple-200 px-1.5 py-0.5 rounded">
@@ -1693,18 +1782,46 @@ export default function ToolsHub({
                                 className="w-full p-1.5 text-xs text-gray-700 border border-gray-200 rounded bg-gray-50 focus:bg-white disabled:bg-transparent disabled:border-transparent ml-0 sm:ml-6 sm:w-[calc(100%-1.5rem)]"
                               />
 
-                              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:ml-6">
-                                <select
-                                  disabled={item.created}
-                                  value={item.assignee}
-                                  onChange={(e) => handleUpdateEditableItem(item.id, 'assignee', e.target.value)}
-                                  className="p-1.5 border border-gray-300 rounded bg-white text-xs font-semibold disabled:opacity-60"
-                                >
-                                  <option value="">Unassigned (Backlog)</option>
-                                  {teamMembers.map(m => (
-                                    <option key={m.id} value={m.name}>{m.name}</option>
-                                  ))}
-                                </select>
+                              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:ml-6 items-start">
+                                <div className="flex flex-col gap-1">
+                                  {(item.assignees || []).length > 0 && (
+                                    <div className="flex flex-wrap gap-1">
+                                      {item.assignees.map(name => (
+                                        <span
+                                          key={name}
+                                          className="inline-flex items-center gap-1 bg-emerald-50 text-emerald-900 border border-emerald-300 px-1.5 py-0.5 rounded-full text-[10px] font-bold"
+                                        >
+                                          <span>{name}</span>
+                                          {!item.created && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleRemoveItemAssignee(item.id, name)}
+                                              className="hover:text-red-700 font-bold"
+                                              title={`Remove ${name}`}
+                                            >
+                                              ✕
+                                            </button>
+                                          )}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                  <select
+                                    disabled={item.created}
+                                    value=""
+                                    onChange={(e) => handleAddItemAssignee(item.id, e.target.value)}
+                                    className="p-1.5 border border-gray-300 rounded bg-white text-xs font-semibold disabled:opacity-60"
+                                  >
+                                    <option value="">
+                                      {(item.assignees || []).length === 0 ? 'Unassigned (+ Add person)' : '+ Add another person...'}
+                                    </option>
+                                    {teamMembers
+                                      .filter(m => !(item.assignees || []).includes(m.name))
+                                      .map(m => (
+                                        <option key={m.id} value={m.name}>{m.name}</option>
+                                      ))}
+                                  </select>
+                                </div>
 
                                 <select
                                   disabled={item.created}

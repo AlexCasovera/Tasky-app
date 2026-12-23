@@ -81,15 +81,15 @@ export default function TaskInspectorModal({
 
   const isTurnoverTask = selectedTask.taskType === 'turnover' || Boolean(selectedTask.icalUnitId);
 
-  const handleQuickAssignTurnover = async (newCleanerName) => {
+  const handleQuickAddCleaner = async (newCleanerName) => {
     if (!newCleanerName || isReassigningCleaner) return;
-    const currentAssignees = selectedTask.assignees || [];
-    if (currentAssignees.length === 1 && currentAssignees[0] === newCleanerName) return;
+    const currentAssignees = Array.isArray(selectedTask.assignees) ? selectedTask.assignees : [];
+    if (currentAssignees.includes(newCleanerName)) return;
 
     setIsReassigningCleaner(true);
     try {
-      const assignNote = `👤 Assigned to ${newCleanerName} by ${currentUserName} [${getCurrentTimestamp()}]`;
-      const updatedAssignees = [newCleanerName];
+      const assignNote = `👤 Added ${newCleanerName} to turnover by ${currentUserName} [${getCurrentTimestamp()}]`;
+      const updatedAssignees = [...currentAssignees, newCleanerName];
       const updatedComments = [...(selectedTask.comments || []), assignNote];
 
       const updatedTask = {
@@ -98,22 +98,26 @@ export default function TaskInspectorModal({
         comments: updatedComments
       };
 
+      const { data: updatedRows, error } = await supabase
+        .from('tasks')
+        .update(mapToDb(updatedTask))
+        .eq('id', updatedTask.id)
+        .select('id, assignees');
+
+      if (error) {
+        alert(`Error adding cleaner: ${error.message}`);
+        return;
+      }
+
+      if (!updatedRows || updatedRows.length === 0) {
+        console.error('[quick-assign] 0 rows updated for task id:', updatedTask.id);
+        alert('Could not save cleaner assignment to database (no matching task row updated).');
+        return;
+      }
+
       setSelectedTask(updatedTask);
       setSelectedAssignees(updatedAssignees);
       setTasks(prev => prev.map(t => (t.id === updatedTask.id ? updatedTask : t)));
-
-      const { error } = await supabase
-        .from('tasks')
-        .update({
-          assignees: updatedAssignees,
-          comments: updatedComments
-        })
-        .eq('id', updatedTask.id);
-
-      if (error) {
-        alert(`Error reassigning cleaner: ${error.message}`);
-        return;
-      }
 
       if (newCleanerName !== currentUserName) {
         await dispatchNotification(
@@ -127,6 +131,47 @@ export default function TaskInspectorModal({
           selectedInstanceDate || selectedTask.date
         );
       }
+    } finally {
+      setIsReassigningCleaner(false);
+    }
+  };
+
+  const handleQuickRemoveCleaner = async (cleanerToRemove) => {
+    if (!cleanerToRemove || isReassigningCleaner) return;
+    const currentAssignees = Array.isArray(selectedTask.assignees) ? selectedTask.assignees : [];
+    const updatedAssignees = currentAssignees.filter(name => name !== cleanerToRemove);
+
+    setIsReassigningCleaner(true);
+    try {
+      const removeNote = `👤 Removed ${cleanerToRemove} from turnover by ${currentUserName} [${getCurrentTimestamp()}]`;
+      const updatedComments = [...(selectedTask.comments || []), removeNote];
+
+      const updatedTask = {
+        ...selectedTask,
+        assignees: updatedAssignees,
+        comments: updatedComments
+      };
+
+      const { data: updatedRows, error } = await supabase
+        .from('tasks')
+        .update(mapToDb(updatedTask))
+        .eq('id', updatedTask.id)
+        .select('id, assignees');
+
+      if (error) {
+        alert(`Error removing cleaner: ${error.message}`);
+        return;
+      }
+
+      if (!updatedRows || updatedRows.length === 0) {
+        console.error('[quick-assign] 0 rows updated for task id:', updatedTask.id);
+        alert('Could not remove cleaner from database (no matching task row updated).');
+        return;
+      }
+
+      setSelectedTask(updatedTask);
+      setSelectedAssignees(updatedAssignees);
+      setTasks(prev => prev.map(t => (t.id === updatedTask.id ? updatedTask : t)));
     } finally {
       setIsReassigningCleaner(false);
     }
@@ -502,24 +547,49 @@ export default function TaskInspectorModal({
 
             <div className="flex justify-between items-center flex-wrap gap-2 text-xs text-gray-500 bg-gray-100 p-2 rounded">
               <div className="flex items-center gap-2 flex-wrap">
-                <span>Assigned to: <strong>{selectedTask.assignees && selectedTask.assignees.length > 0 ? selectedTask.assignees.join(', ') : 'Unassigned (Backlog)'}</strong></span>
+                {userRole === 'admin' && isTurnoverTask && !isCurrentInstanceCompleted ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span>Assigned to:</span>
+                    {(selectedTask.assignees || []).length === 0 ? (
+                      <span className="italic text-gray-400">Unassigned (Backlog)</span>
+                    ) : (
+                      selectedTask.assignees.map(name => (
+                        <span
+                          key={name}
+                          className="inline-flex items-center gap-1 bg-teal-50 text-teal-900 border border-teal-300 px-2 py-0.5 rounded-full text-xs font-bold"
+                        >
+                          <span>{name}</span>
+                          <button
+                            type="button"
+                            disabled={isReassigningCleaner}
+                            onClick={() => handleQuickRemoveCleaner(name)}
+                            className="hover:text-red-600 font-bold disabled:opacity-40"
+                            title={`Remove ${name}`}
+                          >
+                            ✕
+                          </button>
+                        </span>
+                      ))
+                    )}
 
-                {/* ONE-CLICK CLEANER ROUTING (AUTOMATED TURNOVERS ONLY) */}
-                {userRole === 'admin' && isTurnoverTask && !isCurrentInstanceCompleted && (
-                  <div className="flex items-center gap-1.5 bg-teal-50 border border-teal-300 px-2 py-0.5 rounded">
-                    <span className="text-[10px] font-bold text-teal-900 uppercase">Assign Cleaner:</span>
                     <select
                       disabled={isReassigningCleaner}
-                      value={(selectedTask.assignees && selectedTask.assignees[0]) || ''}
-                      onChange={(e) => handleQuickAssignTurnover(e.target.value)}
-                      className="text-xs font-bold text-teal-950 bg-white border border-teal-300 rounded px-1.5 py-0.5 focus:outline-none cursor-pointer"
+                      value=""
+                      onChange={(e) => {
+                        if (e.target.value) handleQuickAddCleaner(e.target.value);
+                      }}
+                      className="text-xs font-bold text-teal-950 bg-teal-50/40 border border-teal-300 rounded px-1.5 py-0.5 focus:outline-none cursor-pointer disabled:opacity-40"
                     >
-                      <option value="" disabled>Select Cleaner...</option>
-                      {teamMembers.map(m => (
-                        <option key={m.id} value={m.name}>{m.name}</option>
-                      ))}
+                      <option value="">+ Add cleaner...</option>
+                      {teamMembers
+                        .filter(m => !(selectedTask.assignees || []).includes(m.name))
+                        .map(m => (
+                          <option key={m.id} value={m.name}>{m.name}</option>
+                        ))}
                     </select>
                   </div>
+                ) : (
+                  <span>Assigned to: <strong>{selectedTask.assignees && selectedTask.assignees.length > 0 ? selectedTask.assignees.join(', ') : 'Unassigned (Backlog)'}</strong></span>
                 )}
               </div>
 
