@@ -1769,19 +1769,27 @@ export default function App() {
 
     const deletedAt = new Date().toISOString();
     const deletedBy = `${currentUserName} (Merged into "${newTitle}")`;
-    const sourceIds = sourceTasks.map(t => t.id);
+    const sourceIds = sourceTasks.map(t => String(t.id));
 
-    await supabase
+    const { error: softDelErr } = await supabase
       .from('tasks')
       .update({ deleted_at: deletedAt, deleted_by: deletedBy })
       .in('id', sourceIds);
 
-    setTasks(prev => [
-      mergedTask,
-      ...prev.map(t =>
-        sourceIds.includes(t.id) ? { ...t, deletedAt, deletedBy } : t
-      )
-    ]);
+    if (softDelErr) {
+      alert(`Merged task created, but could not remove original tasks: ${softDelErr.message}`);
+      return;
+    }
+
+    setTasks(prev => {
+      const withoutDup = prev.filter(t => String(t.id) !== String(mergedTask.id));
+      return [
+        mergedTask,
+        ...withoutDup.map(t =>
+          sourceIds.includes(String(t.id)) ? { ...t, deletedAt, deletedBy } : t
+        )
+      ];
+    });
 
     alert(`✓ Merged ${sourceTasks.length} tasks into "${newTitle}"!`);
   };
