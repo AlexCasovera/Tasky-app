@@ -62,7 +62,7 @@ export const deleteStorageUrls = async (urls = []) => {
 
 // --- NEW SAME-DAY / EMPLOYEE-CREATED TASK PULSE HELPER ---
 export const shouldPulseNewTask = (task, currentUserName, userRole) => {
-  if (!task || task.status === 'completed' || task.deletedAt) return false;
+  if (!task || task.status === 'completed' || task.status === 'skipped' || task.deletedAt) return false;
   if (!currentUserName) return false;
 
   const seenList = Array.isArray(task.seenBy) ? task.seenBy : [];
@@ -92,6 +92,7 @@ export const shouldPulseNewTask = (task, currentUserName, userRole) => {
 // --- RECURRENCE & SCHEDULE ENGINE ---
 export const isTaskScheduledOnDay = (task, dayOfWeekStr, dateStr) => {
   if (!task) return false;
+  if (task.status === 'skipped') return false;
   if (task.endDate && dateStr > task.endDate) return false;
 
   if (task.recurrenceType === 'fixed') {
@@ -130,6 +131,7 @@ export const isTaskScheduledOnDay = (task, dayOfWeekStr, dateStr) => {
 };
 
 export const getMissedDate = (task) => {
+  if (!task || task.status === 'skipped') return null;
   if (task.recurrenceType === 'once' || task.recurrenceType === 'completion') return task.date;
   if (task.recurrenceType === 'fixed') {
     const todayStr = formatDateKey(new Date());
@@ -148,6 +150,7 @@ export const getMissedDate = (task) => {
       d.setDate(d.getDate() - i);
       const checkDateStr = formatDateKey(d);
       if (rescheduledMap[checkDateStr]) continue;
+      if ((task.exceptionDates || []).includes(checkDateStr)) continue;
       const dayOfWeekStr = daysOfWeek[d.getDay()];
       if (isTaskScheduledOnDay(task, dayOfWeekStr, checkDateStr)) {
         return checkDateStr;
@@ -158,8 +161,8 @@ export const getMissedDate = (task) => {
 };
 
 export const isTaskPastDue = (task) => {
-  if (!task.date || task.date.trim() === '') return false;
-  if (task.status === 'completed') return false;
+  if (!task || !task.date || task.date.trim() === '') return false;
+  if (task.status === 'completed' || task.status === 'skipped') return false;
   const todayStr = formatDateKey(new Date());
 
   if (task.recurrenceType === 'once' || task.recurrenceType === 'completion') {
@@ -179,7 +182,7 @@ export const isTaskPastDue = (task) => {
 };
 
 export const isTaskDueToday = (task, instanceDateStr = null) => {
-  if (!task || task.status === 'completed') return false;
+  if (!task || task.status === 'completed' || task.status === 'skipped') return false;
   const todayStr = formatDateKey(new Date());
   const dateToCheck = instanceDateStr || task.date;
   return dateToCheck === todayStr;
@@ -187,7 +190,7 @@ export const isTaskDueToday = (task, instanceDateStr = null) => {
 
 export const isTaskActiveOnDay = (task, dayOfWeekStr, dateStr) => {
   if (!task) return false;
-  if (task.status === 'completed') return false;
+  if (task.status === 'completed' || task.status === 'skipped') return false;
   if (task.completedDates && task.completedDates.includes(dateStr)) return false;
   if (task.exceptionDates && task.exceptionDates.includes(dateStr)) return false;
   if (task.rescheduledDates && task.rescheduledDates[dateStr]) return false;

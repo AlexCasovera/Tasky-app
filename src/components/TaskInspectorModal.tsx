@@ -1442,6 +1442,56 @@ export default function TaskInspectorModal({
                 {isEditing ? 'Cancel Edit' : 'Full Edit Settings'}
               </button>
 
+              <button
+                type="button"
+                onClick={async () => {
+                  const skipDate = selectedInstanceDate || selectedTask.date || formatDateKey(new Date());
+                  const isRecurring = selectedTask.recurrenceType !== 'once';
+                  const confirmMsg = isRecurring
+                    ? `Skip "${selectedTask.title}" for ${skipDate} only (Holiday/PTO)?\n\nIt will be hidden from the employee's feed and won't show as completed in the EOD report. Future dates will stay on schedule.`
+                    : `Skip "${selectedTask.title}" (${skipDate})?\n\nIt will not show up on the employee's feed or as completed in the EOD report.`;
+
+                  if (!window.confirm(confirmMsg)) return;
+
+                  const skipNote = `⏭️ Occurrence (${skipDate}) skipped (Holiday/PTO) by ${currentUserName} [${getCurrentTimestamp()}]`;
+                  const nextExceptionDates = [...new Set([...(selectedTask.exceptionDates || []), skipDate])];
+                  const nextInProgressDates = (selectedTask.inProgressDates || []).filter(d => d !== skipDate);
+                  const nextPausedDates = (selectedTask.pausedDates || []).filter(d => d !== skipDate);
+                  const nextStatus = isRecurring ? selectedTask.status : 'skipped';
+
+                  const updatedTask = {
+                    ...selectedTask,
+                    status: nextStatus,
+                    exceptionDates: nextExceptionDates,
+                    inProgressDates: nextInProgressDates,
+                    pausedDates: nextPausedDates,
+                    comments: [...(selectedTask.comments || []), skipNote]
+                  };
+
+                  const { data: updatedRows, error } = await supabase
+                    .from('tasks')
+                    .update(mapToDb(updatedTask))
+                    .eq('id', selectedTask.id)
+                    .select('id, exception_dates, status');
+
+                  if (error) {
+                    alert(`Error skipping occurrence: ${error.message}`);
+                    return;
+                  }
+
+                  if (!updatedRows || updatedRows.length === 0) {
+                    alert('Could not save skip to database (no matching task row updated).');
+                    return;
+                  }
+
+                  setTasks(prev => prev.map(t => (t.id === selectedTask.id ? updatedTask : t)));
+                  setSelectedTask(null);
+                }}
+                className="text-xs text-slate-600 font-bold hover:underline"
+              >
+                ⏭️ {selectedTask.recurrenceType !== 'once' ? 'Skip This Date' : 'Skip Task'}
+              </button>
+
               {selectedTask.recurrenceType !== 'once' && (
                 <button
                   type="button"
